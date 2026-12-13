@@ -25,8 +25,8 @@ function peakSample(pcm: Buffer): number {
 function mockFfmpegProcess() {
   const process = new EventEmitter() as any;
   process.stdin = { destroy: vi.fn() };
-  process.stdout = { destroy: vi.fn() };
-  process.stderr = { destroy: vi.fn() };
+  process.stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+  process.stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() });
   process.exitCode = null;
   process.signalCode = null;
   process.killed = false;
@@ -186,8 +186,7 @@ describe("AudioPlayer ducking", () => {
     vi.useFakeTimers();
     const player = new AudioPlayer(logger);
     const ffmpeg = mockFfmpegProcess();
-    (player as any).ffmpeg = ffmpeg;
-    (player as any).ffmpegProcesses.add(ffmpeg);
+    (player as any).source = (player as any).wrapFfmpegProcess(ffmpeg, { onClose() {}, onError() {} });
 
     player.stop();
 

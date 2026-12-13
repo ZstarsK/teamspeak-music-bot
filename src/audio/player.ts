@@ -110,6 +110,74 @@ const EXTERNAL_STREAM_STALL_TIMEOUT_MS = 6_000;
 const EXTERNAL_STREAM_STALL_CHECK_INTERVAL_MS = 500;
 const FFMPEG_FORCE_KILL_TIMEOUT_MS = 1_500;
 
+/** Raw PCM the encoder takes as-is: 48 kHz, 16-bit little-endian, stereo. */
+export const NATIVE_PCM_SAMPLE_RATE = 48_000;
+
+/**
+ * Where one playback session's 48 kHz s16le stereo PCM comes from: an ffmpeg
+ * process that decodes/resamples, or a caller's stream that already carries
+ * PCM in that format and is read directly.
+ */
+interface PcmSource {
+  readonly kind: "ffmpeg" | "direct";
+  readonly output: NodeJS.ReadableStream;
+  /** Stop producing audio. The source still reports its close once. */
+  terminate(reason: string): void;
+}
+
+interface PcmSourceHandlers {
+  onClose(code: number | null, signal: NodeJS.Signals | null): void;
+  onError(err: Error): void;
+}
+
+interface PlaybackSessionOptions {
+  source: string;
+  display: string;
+  currentUrl: string;
+  seekSeconds: number;
+  cleanup?: () => void | Promise<void>;
+  initialBufferBytes?: number;
+  rebufferBytes?: number;
+  suppressTrackEnd?: boolean;
+  onSourceClosed?: (event: ExternallyControlledSourceCloseEvent) => void | Promise<void>;
+  onSourceFailure?: (err: Error) => void | Promise<void>;
+}
+
+/** Read a caller's PCM stream straight into the player, without ffmpeg. */
+function createDirectPcmSource(
+  input: NodeJS.ReadableStream,
+  handlers: PcmSourceHandlers,
+  logger: Logger,
+): PcmSource {
+  let closed = false;
+  const finish = (): void => {
+    if (closed) return;
+    closed = true;
+    input.removeListener("end", finish);
+    input.removeListener("close", finish);
+    handlers.onClose(null, null);
+  };
+  (input as { unpipe?: () => void }).unpipe?.();
+  // Kept for the stream's lifetime: an unhandled 'error' would crash the process.
+  input.on("error", (err: Error) => {
+    logger.warn({ err }, "PCM input stream error");
+    finish();
+  });
+  input.on("end", finish);
+  input.on("close", finish);
+  const readable = input as { readableEnded?: boolean; destroyed?: boolean };
+  if (readable.readableEnded || readable.destroyed) queueMicrotask(finish);
+  return {
+    kind: "direct",
+    output: input,
+    terminate: () => {
+      // The stream belongs to the caller, who stops it in its cleanup.
+      input.pause();
+      queueMicrotask(finish);
+    },
+  };
+}
+
 /** Check whether playback depends on a caller-owned streaming source */
 function isExternallyControlledAudioSource(source: string): boolean {
   return source === "encoded-stream" || source === "pcm-stream" || source === "pcm-pipe";
@@ -117,10 +185,15 @@ function isExternallyControlledAudioSource(source: string): boolean {
 
 export interface AudioPlayerOptions {
   maxVolume?: number;
+  /** Expected packet loss to the TS server (0-100); tunes the Opus encoder. */
+  packetLossPercent?: number;
+  /** Opus CBR bitrate in kbps (0 = libopus automatic VBR). */
+  voiceBitrateKbps?: number;
 }
 
 export class AudioPlayer extends EventEmitter {
-  private ffmpeg: ChildProcess | null = null;
+  private source: PcmSource | null = null;
+  private detachSourceOutput: (() => void) | null = null;
   private ffmpegProcesses = new Set<ChildProcess>();
   private ffmpegKillTimers = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
   private encoder: Encoder;
@@ -136,7 +209,7 @@ export class AudioPlayer extends EventEmitter {
   private sessionId = 0;
   private static readonly BUFFER_HIGH_WATER = 960 * 1024; // ~5s of PCM at 48kHz stereo
   private static readonly BUFFER_LOW_WATER = 480 * 1024;  // ~2.5s
-  private ffmpegPaused = false;
+  private sourcePaused = false;
   private spawnFailed = false; // true if ffmpeg spawn errored (prevent trackEnd cascade)
   private consecutiveFailures = 0;
   private static readonly MAX_CONSECUTIVE_FAILURES = 3;
@@ -155,8 +228,16 @@ export class AudioPlayer extends EventEmitter {
 
   constructor(logger: Logger, options: AudioPlayerOptions = {}) {
     super();
-    this.encoder = createOpusEncoder();
+    const encoder = createOpusEncoder({
+      packetLossPercent: options.packetLossPercent,
+      voiceBitrateKbps: options.voiceBitrateKbps,
+    });
+    this.encoder = encoder;
     this.logger = logger;
+    this.logger.info(
+      { bitrate: encoder.bitrate, constantBitrate: encoder.constantBitrate },
+      "Opus encoder configured",
+    );
     this.maxVolume = getConfiguredMaxVolume({ maxVolume: options.maxVolume ?? DEFAULT_MAX_VOLUME });
     this.volume = Math.min(DEFAULT_VOLUME, this.maxVolume);
   }
@@ -243,13 +324,29 @@ export class AudioPlayer extends EventEmitter {
     } = {},
   ): void {
     const seekSeconds = options.seekSeconds ?? 0;
+    const inputSampleRate = options.inputSampleRate ?? 44100;
+    const session: PlaybackSessionOptions = {
+      source: "pcm-stream",
+      display: "stdin",
+      currentUrl: "pipe:stdin",
+      seekSeconds,
+      cleanup: options.cleanup,
+      suppressTrackEnd: options.suppressTrackEnd,
+      onSourceClosed: options.onSourceClosed,
+      onSourceFailure: options.onSourceFailure,
+    };
+    // Already in the encoder's format: no decode or resample step needed.
+    if (inputSampleRate === NATIVE_PCM_SAMPLE_RATE && seekSeconds <= 0) {
+      this.startSession(session, (handlers) => createDirectPcmSource(input, handlers, this.logger));
+      return;
+    }
     const args: string[] = [];
     if (seekSeconds > 0) {
       args.push("-ss", String(seekSeconds));
     }
     args.push(
       "-f", "s16le",
-      "-ar", String(options.inputSampleRate ?? 44100),
+      "-ar", String(inputSampleRate),
       "-ac", "2",
       "-i", "pipe:0",
       "-f", "s16le",
@@ -259,17 +356,7 @@ export class AudioPlayer extends EventEmitter {
       "-",
     );
 
-    this.playWithFfmpegArgs(args, {
-      source: "pcm-stream",
-      display: "stdin",
-      currentUrl: "pipe:stdin",
-      seekSeconds,
-      cleanup: options.cleanup,
-      stdin: input,
-      suppressTrackEnd: options.suppressTrackEnd,
-      onSourceClosed: options.onSourceClosed,
-      onSourceFailure: options.onSourceFailure,
-    });
+    this.playWithFfmpegArgs(args, { ...session, stdin: input });
   }
 
   playEncodedStream(
@@ -319,19 +406,87 @@ export class AudioPlayer extends EventEmitter {
 
   private playWithFfmpegArgs(
     args: string[],
-    options: {
-      source: string;
-      display: string;
-      currentUrl: string;
-      seekSeconds: number;
-      cleanup?: () => void | Promise<void>;
-      stdin?: NodeJS.ReadableStream;
-      initialBufferBytes?: number;
-      rebufferBytes?: number;
-      suppressTrackEnd?: boolean;
-      onSourceClosed?: (event: ExternallyControlledSourceCloseEvent) => void | Promise<void>;
-      onSourceFailure?: (err: Error) => void | Promise<void>;
-    },
+    options: PlaybackSessionOptions & { stdin?: NodeJS.ReadableStream },
+  ): void {
+    // Prevent rapid-fire spawn attempts when ffmpeg is broken
+    if (this.consecutiveFailures >= AudioPlayer.MAX_CONSECUTIVE_FAILURES) {
+      this.stop();
+      this.logger.error(
+        { failures: this.consecutiveFailures, ffmpeg: getFfmpegCommand() },
+        "Too many consecutive ffmpeg failures — ffmpeg binary may be missing or broken. Stopping playback."
+      );
+      // The caller's source never got played: let it release what it holds.
+      const cleanup = options.cleanup;
+      if (cleanup) {
+        Promise.resolve()
+          .then(() => cleanup())
+          .catch((err) => this.logger.warn({ err }, "Playback source cleanup failed"));
+      }
+      this.emit("error", new Error("ffmpeg unavailable after repeated failures"));
+      return;
+    }
+
+    this.startSession(options, (handlers) => {
+      const ffmpegBin = getFfmpegCommand();
+      this.logger.info({ ffmpeg: ffmpegBin }, "Using ffmpeg binary");
+      const ffmpeg = spawn(ffmpegBin, args, { stdio: [options.stdin ? "pipe" : "ignore", "pipe", "pipe"] });
+      // Prevent stream errors from crashing the process
+      if (options.stdin && ffmpeg.stdin) {
+        const ffmpegStdin = ffmpeg.stdin;
+        (options.stdin as { unpipe?: () => void }).unpipe?.();
+        options.stdin.on("error", (err) => {
+          this.logger.warn({ err }, "PCM input stream error");
+        });
+        ffmpegStdin.on("error", (err) => {
+          this.logger.warn({ err }, "FFmpeg stdin error");
+        });
+        options.stdin.pipe(ffmpegStdin);
+      }
+      return this.wrapFfmpegProcess(ffmpeg, handlers);
+    });
+  }
+
+  /** Track an ffmpeg process as this session's PCM source. */
+  private wrapFfmpegProcess(ffmpeg: ChildProcess, handlers: PcmSourceHandlers): PcmSource {
+    this.ffmpegProcesses.add(ffmpeg);
+    ffmpeg.stdout!.on("error", (err) => {
+      this.logger.warn({ err }, "FFmpeg stdout error");
+    });
+    ffmpeg.stderr!.on("error", (err) => {
+      this.logger.warn({ err }, "FFmpeg stderr error");
+    });
+    // Log FFmpeg stderr at info level for debugging playback issues
+    ffmpeg.stderr!.on("data", (data: Buffer) => {
+      const msg = data.toString().trimEnd();
+      if (msg.includes("Error") || msg.includes("error") || msg.includes("HTTP") || msg.includes("Opening") || msg.includes("Stream")) {
+        this.logger.info({ ffmpegStderr: msg }, "FFmpeg stderr");
+      } else {
+        this.logger.debug({ stderr: msg }, "FFmpeg stderr");
+      }
+    });
+    ffmpeg.on("close", (code, signal) => {
+      this.forgetFfmpegProcess(ffmpeg);
+      handlers.onClose(code, signal);
+    });
+    ffmpeg.on("error", (err) => {
+      this.logger.error({ err }, "FFmpeg error");
+      this.forgetFfmpegProcess(ffmpeg);
+      handlers.onError(err);
+    });
+    return {
+      kind: "ffmpeg",
+      output: ffmpeg.stdout!,
+      terminate: (reason) => this.terminateFfmpegProcess(ffmpeg, reason),
+    };
+  }
+
+  /**
+   * Run one playback session: buffer the source's PCM for the frame loop and
+   * watch it for missing data, stalls and its end, whatever the source is.
+   */
+  private startSession(
+    options: PlaybackSessionOptions,
+    createSource: (handlers: PcmSourceHandlers) => PcmSource,
   ): void {
     this.stop();
     this.sessionId++;
@@ -340,7 +495,7 @@ export class AudioPlayer extends EventEmitter {
     this.seekOffset = options.seekSeconds;
     this.framesPlayed = 0;
     this.lastFrameAt = 0;
-    this.ffmpegPaused = false;
+    this.sourcePaused = false;
     this.spawnFailed = false;
     this.cleanupCurrentSource = options.cleanup ?? null;
     this.initialBufferTargetBytes = Math.max(0, options.initialBufferBytes ?? 0);
@@ -351,6 +506,23 @@ export class AudioPlayer extends EventEmitter {
     let sourceFailureReported = false;
     let sourceCloseReported = false;
     let lastPcmDataAt = 0;
+    let gotFirstData = false;
+    let source: PcmSource | null = null;
+    const isCurrent = (): boolean => this.sessionId === playSessionId && source !== null && this.source === source;
+    const closeEvent = (
+      reason: ExternallyControlledSourceCloseReason,
+      code: number | null = null,
+      signal: NodeJS.Signals | null = null,
+    ): ExternallyControlledSourceCloseEvent => ({
+      source: options.source,
+      input: options.display,
+      code,
+      signal,
+      gotData: gotFirstData,
+      framesPlayed: this.framesPlayed,
+      elapsed: this.getElapsed(),
+      reason,
+    });
     const reportSuppressedSourceFailure = (err: Error): void => {
       if (sourceFailureReported) return;
       sourceFailureReported = true;
@@ -366,48 +538,11 @@ export class AudioPlayer extends EventEmitter {
         .catch((callbackErr) => this.logger.warn({ err: callbackErr }, "Playback source close callback failed"));
     };
 
-    // Prevent rapid-fire spawn attempts when ffmpeg is broken
-    if (this.consecutiveFailures >= AudioPlayer.MAX_CONSECUTIVE_FAILURES) {
-      this.logger.error(
-        { failures: this.consecutiveFailures, ffmpeg: getFfmpegCommand() },
-        "Too many consecutive ffmpeg failures — ffmpeg binary may be missing or broken. Stopping playback."
-      );
-      this.state = "idle";
-      this.emit("error", new Error("ffmpeg unavailable after repeated failures"));
-      return;
-    }
-
     this.logger.info(
       { source: options.source, input: options.display, seek: options.seekSeconds },
       "Starting playback",
     );
 
-    const ffmpegBin = getFfmpegCommand();
-    this.logger.info({ ffmpeg: ffmpegBin }, "Using ffmpeg binary");
-    const ffmpeg = spawn(ffmpegBin, args, { stdio: [options.stdin ? "pipe" : "ignore", "pipe", "pipe"] });
-    this.ffmpeg = ffmpeg;
-    this.ffmpegProcesses.add(ffmpeg);
-
-    // Prevent stream errors from crashing the process
-    if (options.stdin && ffmpeg.stdin) {
-      const ffmpegStdin = ffmpeg.stdin;
-      (options.stdin as any).unpipe?.();
-      options.stdin.on("error", (err) => {
-        this.logger.warn({ err }, "PCM input stream error");
-      });
-      ffmpegStdin.on("error", (err) => {
-        this.logger.warn({ err }, "FFmpeg stdin error");
-      });
-      options.stdin.pipe(ffmpegStdin);
-    }
-    ffmpeg.stdout!.on("error", (err) => {
-      this.logger.warn({ err }, "FFmpeg stdout error");
-    });
-    ffmpeg.stderr!.on("error", (err) => {
-      this.logger.warn({ err }, "FFmpeg stderr error");
-    });
-
-    let gotFirstData = false;
     const noDataTimeoutMs =
       options.source === "encoded-stream"
         ? ENCODED_STREAM_NO_DATA_TIMEOUT_MS
@@ -420,19 +555,10 @@ export class AudioPlayer extends EventEmitter {
         const err = new Error(`No PCM data received from ${options.source}`);
         this.logger.warn({ source: options.source, input: options.display }, "No PCM data received after playback start");
         this.spawnFailed = true;
-        this.terminateFfmpegProcess(ffmpeg, "no-data");
+        source?.terminate("no-data");
         if (this.suppressTrackEnd) {
           this.logger.warn({ source: options.source }, "Suppressing no-data error for externally controlled playback source");
-          reportSuppressedSourceClose({
-            source: options.source,
-            input: options.display,
-            code: null,
-            signal: null,
-            gotData: false,
-            framesPlayed: this.framesPlayed,
-            elapsed: this.getElapsed(),
-            reason: "no-data",
-          });
+          reportSuppressedSourceClose(closeEvent("no-data"));
           reportSuppressedSourceFailure(err);
           return;
         }
@@ -450,8 +576,7 @@ export class AudioPlayer extends EventEmitter {
         if (
           streamStallReported ||
           this.state !== "playing" ||
-          !this.ffmpeg ||
-          ffmpeg !== this.ffmpeg ||
+          !isCurrent() ||
           !gotFirstData ||
           lastPcmDataAt <= 0 ||
           this.discardingAudio
@@ -483,37 +608,59 @@ export class AudioPlayer extends EventEmitter {
         );
         this.spawnFailed = true;
         if (this.suppressTrackEnd) {
-          reportSuppressedSourceClose({
-            source: options.source,
-            input: options.display,
-            code: null,
-            signal: null,
-            gotData: gotFirstData,
-            framesPlayed: this.framesPlayed,
-            elapsed: this.getElapsed(),
-            reason: "stalled",
-          });
+          reportSuppressedSourceClose(closeEvent("stalled"));
           reportSuppressedSourceFailure(err);
         } else {
           this.emit("error", err);
         }
-        this.terminateFfmpegProcess(ffmpeg, "stream-stall");
+        source?.terminate("stream-stall");
       }, EXTERNAL_STREAM_STALL_CHECK_INTERVAL_MS);
       streamStallTimer.unref?.();
     }
-    ffmpeg.stdout!.on("data", (chunk: Buffer) => {
-      if (this.sessionId !== playSessionId || ffmpeg !== this.ffmpeg) return;
+
+    const handlers: PcmSourceHandlers = {
+      onClose: (code, signal) => {
+        if (noDataTimer) clearTimeout(noDataTimer);
+        if (streamStallTimer) clearInterval(streamStallTimer);
+        this.logger.info(
+          { source: source?.kind, exitCode: code, signal, gotData: gotFirstData, framesPlayed: this.framesPlayed },
+          "Playback source closed",
+        );
+        if (this.sessionId !== playSessionId) return;
+        if (this.suppressTrackEnd) {
+          reportSuppressedSourceClose(closeEvent("closed", code, signal));
+          reportSuppressedSourceFailure(
+            new Error(`Externally controlled source stopped before audio completed (code=${code ?? "null"}, signal=${signal ?? "null"}, gotData=${gotFirstData})`),
+          );
+        }
+        // Signal the frame loop that no more data is coming
+        if (this.source === source) this.source = null;
+      },
+      onError: (err) => {
+        if (this.sessionId !== playSessionId) return;
+        this.spawnFailed = true;
+        this.consecutiveFailures++;
+        if (this.source === source) this.source = null;
+        this.emit("error", err);
+      },
+    };
+
+    const current = createSource(handlers);
+    source = current;
+    this.source = current;
+    const onData = (chunk: Buffer): void => {
+      if (!isCurrent()) return;
       lastPcmDataAt = Date.now();
       if (!gotFirstData) {
         gotFirstData = true;
         if (noDataTimer) clearTimeout(noDataTimer);
-        this.logger.info({ bytes: chunk.length }, "FFmpeg: first PCM data received");
+        this.logger.info({ source: current.kind, bytes: chunk.length }, "First PCM data received");
       }
       if (this.discardingAudio) {
         this.discardPcmChunk(chunk);
         return;
       }
-      this.pcmBuffer = Buffer.concat([this.pcmBuffer, chunk]);
+      this.pcmBuffer = this.pcmBuffer.length > 0 ? Buffer.concat([this.pcmBuffer, chunk]) : chunk;
       if (this.initialBuffering && this.pcmBuffer.length >= this.initialBufferTargetBytes) {
         this.initialBuffering = false;
         this.nextFrameTime = performance.now();
@@ -530,61 +677,14 @@ export class AudioPlayer extends EventEmitter {
           "Playback buffer refilled",
         );
       }
-      // Backpressure: pause FFmpeg stdout when buffer is too large
-      if (this.pcmBuffer.length > AudioPlayer.BUFFER_HIGH_WATER && !this.ffmpegPaused && ffmpeg === this.ffmpeg && ffmpeg.stdout) {
-        ffmpeg.stdout.pause();
-        this.ffmpegPaused = true;
+      // Backpressure: stop reading the source while the buffer is too large
+      if (this.pcmBuffer.length > AudioPlayer.BUFFER_HIGH_WATER && !this.sourcePaused) {
+        current.output.pause();
+        this.sourcePaused = true;
       }
-    });
-
-    ffmpeg.on("close", (code, signal) => {
-      if (noDataTimer) clearTimeout(noDataTimer);
-      if (streamStallTimer) clearInterval(streamStallTimer);
-      this.forgetFfmpegProcess(ffmpeg);
-      this.logger.info({ exitCode: code, signal, gotData: gotFirstData, framesPlayed: this.framesPlayed }, "FFmpeg process closed");
-      if (
-        this.sessionId === playSessionId &&
-        this.suppressTrackEnd
-      ) {
-        reportSuppressedSourceClose({
-          source: options.source,
-          input: options.display,
-          code,
-          signal,
-          gotData: gotFirstData,
-          framesPlayed: this.framesPlayed,
-          elapsed: this.getElapsed(),
-          reason: "closed",
-        });
-        reportSuppressedSourceFailure(
-          new Error(`Externally controlled source stopped before audio completed (code=${code ?? "null"}, signal=${signal ?? "null"}, gotData=${gotFirstData})`),
-        );
-      }
-      if (this.sessionId === playSessionId) {
-        this.ffmpeg = null; // Signal frame loop that no more data is coming
-      }
-    });
-
-    ffmpeg.on("error", (err) => {
-      this.logger.error({ err }, "FFmpeg error");
-      this.forgetFfmpegProcess(ffmpeg);
-      if (this.sessionId === playSessionId) {
-        this.spawnFailed = true;
-        this.consecutiveFailures++;
-        this.emit("error", err);
-      }
-    });
-
-    // Log FFmpeg stderr at info level for debugging playback issues
-    ffmpeg.stderr!.on("data", (data: Buffer) => {
-      const msg = data.toString().trimEnd();
-      // Log important FFmpeg messages at info level
-      if (msg.includes("Error") || msg.includes("error") || msg.includes("HTTP") || msg.includes("Opening") || msg.includes("Stream")) {
-        this.logger.info({ ffmpegStderr: msg }, "FFmpeg stderr");
-      } else {
-        this.logger.debug({ stderr: msg }, "FFmpeg stderr");
-      }
-    });
+    };
+    current.output.on("data", onData);
+    this.detachSourceOutput = () => current.output.removeListener("data", onData);
 
     this.state = "playing";
     this.startFrameLoop();
@@ -614,7 +714,7 @@ export class AudioPlayer extends EventEmitter {
       if (this.state === "playing") {
         if (this.initialBuffering || this.rebuffering) {
           this.nextFrameTime = performance.now();
-        } else if (this.pcmBuffer.length < PCM_FRAME_BYTES && this.ffmpeg && this.rebufferTargetBytes > 0) {
+        } else if (this.pcmBuffer.length < PCM_FRAME_BYTES && this.source && this.rebufferTargetBytes > 0) {
           this.rebuffering = true;
           this.nextFrameTime = performance.now();
           this.logger.warn(
@@ -628,13 +728,13 @@ export class AudioPlayer extends EventEmitter {
         this.nextFrameTime = performance.now();
       }
 
-      if (!this.ffmpeg && this.pcmBuffer.length < PCM_FRAME_BYTES) {
+      if (!this.source && this.pcmBuffer.length < PCM_FRAME_BYTES) {
         this.frameLoopRunning = false;
         if (this.state !== "idle") {
           this.state = "idle";
-          // Don't emit trackEnd if ffmpeg spawn failed — prevents infinite retry cascade
+          // Don't emit trackEnd if the source failed — prevents infinite retry cascade
           if (this.spawnFailed) {
-            this.logger.warn("Suppressing trackEnd due to ffmpeg spawn failure");
+            this.logger.warn("Suppressing trackEnd due to playback source failure");
           } else if (this.suppressTrackEnd) {
             this.logger.warn("Suppressing trackEnd for externally controlled playback source");
           } else {
@@ -655,10 +755,9 @@ export class AudioPlayer extends EventEmitter {
     const pcmFrame = this.pcmBuffer.subarray(0, PCM_FRAME_BYTES);
     this.pcmBuffer = this.pcmBuffer.subarray(PCM_FRAME_BYTES);
 
-    // Backpressure: resume FFmpeg stdout when buffer drains below low-water mark
-    if (this.ffmpegPaused && this.pcmBuffer.length < AudioPlayer.BUFFER_LOW_WATER && this.ffmpeg?.stdout) {
-      this.ffmpeg.stdout.resume();
-      this.ffmpegPaused = false;
+    // Backpressure: read the source again once the buffer drains below low-water mark
+    if (this.pcmBuffer.length < AudioPlayer.BUFFER_LOW_WATER) {
+      this.resumeSourceOutput();
     }
 
     try {
@@ -748,11 +847,15 @@ export class AudioPlayer extends EventEmitter {
     this.pcmBuffer = remainder === 0
       ? Buffer.alloc(0)
       : this.pcmBuffer.subarray(this.pcmBuffer.length - remainder);
-    if (this.ffmpegPaused && this.ffmpeg?.stdout) {
-      this.ffmpeg.stdout.resume();
-      this.ffmpegPaused = false;
-    }
+    this.resumeSourceOutput();
     this.nextFrameTime = performance.now();
+  }
+
+  private resumeSourceOutput(): void {
+    if (this.sourcePaused && this.source) {
+      this.source.output.resume();
+    }
+    this.sourcePaused = false;
   }
 
   private discardPcmChunk(chunk: Buffer): void {
@@ -763,10 +866,7 @@ export class AudioPlayer extends EventEmitter {
     this.pcmBuffer = remainder === 0
       ? Buffer.alloc(0)
       : merged.subarray(merged.length - remainder);
-    if (this.ffmpegPaused && this.ffmpeg?.stdout) {
-      this.ffmpeg.stdout.resume();
-      this.ffmpegPaused = false;
-    }
+    this.resumeSourceOutput();
     this.nextFrameTime = performance.now();
   }
 
@@ -808,9 +908,11 @@ export class AudioPlayer extends EventEmitter {
   stop(options: { skipCleanup?: boolean } = {}): void {
     this.sessionId++;
     this.frameLoopRunning = false;
-    if (this.ffmpeg) {
-      this.terminateFfmpegProcess(this.ffmpeg, "stop");
-      this.ffmpeg = null;
+    this.detachSourceOutput?.();
+    this.detachSourceOutput = null;
+    if (this.source) {
+      this.source.terminate("stop");
+      this.source = null;
     }
     const cleanup = options.skipCleanup ? null : this.cleanupCurrentSource;
     this.cleanupCurrentSource = null;
@@ -820,7 +922,7 @@ export class AudioPlayer extends EventEmitter {
         .catch((err) => this.logger.warn({ err }, "Playback source cleanup failed"));
     }
     this.pcmBuffer = Buffer.alloc(0);
-    this.ffmpegPaused = false;
+    this.sourcePaused = false;
     this.spawnFailed = false;
     this.state = "idle";
     this.currentUrl = "";
@@ -866,9 +968,6 @@ export class AudioPlayer extends EventEmitter {
     const timer = this.ffmpegKillTimers.get(process);
     if (timer) clearTimeout(timer);
     this.ffmpegKillTimers.delete(process);
-    if (this.ffmpeg === process) {
-      this.ffmpeg = null;
-    }
   }
 
   /** Reset the consecutive failure counter (e.g. after user action) */
