@@ -262,3 +262,39 @@ describe("PlayQueue", () => {
     expect(queue.current()?.id).toBe("3");
   });
 });
+
+describe("PlayQueue snapshot/restore", () => {
+  it("round-trips songs, position and mode without stream URLs", () => {
+    const queue = new PlayQueue();
+    queue.addMany([makeSong("1"), makeSong("2"), makeSong("3")]);
+    queue.setMode(PlayMode.RandomLoop);
+    queue.playAt(2);
+
+    const copy = new PlayQueue();
+    expect(copy.restore(JSON.parse(JSON.stringify(queue.snapshot())))).toBe(3);
+    expect(copy.list().map((s) => s.id)).toEqual(["1", "2", "3"]);
+    expect(copy.current()?.id).toBe("3");
+    expect(copy.getMode()).toBe(PlayMode.RandomLoop);
+    expect(copy.list().every((s) => s.url === undefined)).toBe(true);
+  });
+
+  it("drops malformed entries and keeps the current song aligned", () => {
+    const queue = new PlayQueue();
+    const count = queue.restore({
+      songs: [{ id: "", platform: "netease" }, makeSong("a"), { id: "x", platform: "napster" }, makeSong("b")],
+      currentIndex: 3,
+      mode: "bogus",
+    });
+    expect(count).toBe(2);
+    expect(queue.current()?.id).toBe("b");
+    expect(queue.getMode()).toBe(PlayMode.Sequential);
+  });
+
+  it("treats garbage as an empty queue", () => {
+    const queue = new PlayQueue();
+    queue.add(makeSong("old"));
+    expect(queue.restore(null)).toBe(0);
+    expect(queue.isEmpty()).toBe(true);
+    expect(queue.current()).toBeNull();
+  });
+});
