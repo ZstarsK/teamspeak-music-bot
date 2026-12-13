@@ -31,12 +31,14 @@
               <div class="bot-name">{{ bot.name }}</div>
               <div class="ducking-meter">
                 <span class="ducking-meter-label">Ducking</span>
-                <span :class="['ducking-pill', bot.duckingActive ? 'active' : '']">
-                  {{ bot.duckingActive ? '压低中' : '待机' }}
+                <span :class="['ducking-pill', duckingPillClass(bot)]">
+                  {{ duckingStateText(bot) }}
                 </span>
-                <span>{{ formatDuckingLevel(bot) }}</span>
-                <span>{{ formatDuckingFrames(bot) }}</span>
-                <span>{{ formatDuckingReason(bot) }}</span>
+                <template v-if="isDuckingEnabled(bot)">
+                  <span>{{ formatDuckingLevel(bot) }}</span>
+                  <span>{{ formatDuckingFrames(bot) }}</span>
+                  <span>{{ formatDuckingReason(bot) }}</span>
+                </template>
               </div>
             </div>
             <div class="bot-status" :class="botStatusClass(bot)">
@@ -96,12 +98,15 @@
           <div class="ducking-live-panel">
             <div class="ducking-live-row">
               <span>实时音量</span>
-              <strong>{{ formatDuckingLevel(editingBotStatus) }}</strong>
+              <strong>{{ isDuckingEnabled(editingBotStatus) ? formatDuckingLevel(editingBotStatus) : '—' }}</strong>
             </div>
             <div class="ducking-live-meta">
-              <span>{{ editingBotStatus?.duckingActive ? '压低中' : '待机' }}</span>
-              <span>{{ formatDuckingFrames(editingBotStatus) }}</span>
-              <span>{{ formatDuckingReason(editingBotStatus) }}</span>
+              <span>{{ duckingStateText(editingBotStatus) }}</span>
+              <template v-if="isDuckingEnabled(editingBotStatus)">
+                <span>{{ formatDuckingFrames(editingBotStatus) }}</span>
+                <span>{{ formatDuckingReason(editingBotStatus) }}</span>
+              </template>
+              <span v-else>不检测说话，也不压低音乐</span>
             </div>
           </div>
           <div class="setting-row modal-setting-row">
@@ -654,6 +659,22 @@ function botStatusText(bot: any) {
   if (bot.playing) return '播放中';
   if (bot.paused) return '已暂停';
   return '在线';
+}
+
+// The last sample stays in the status after ducking is switched off, so the
+// readings only mean something while it is on.
+function isDuckingEnabled(bot: any | null | undefined) {
+  return bot?.duckingEnabled !== false;
+}
+
+function duckingStateText(bot: any | null | undefined) {
+  if (!isDuckingEnabled(bot)) return '已关闭';
+  return bot?.duckingActive ? '压低中' : '待机';
+}
+
+function duckingPillClass(bot: any | null | undefined) {
+  if (!isDuckingEnabled(bot)) return 'off';
+  return bot?.duckingActive ? 'active' : '';
 }
 
 function formatDuckingLevel(bot: any | null | undefined) {
@@ -1283,6 +1304,11 @@ onUnmounted(() => {
   &.active {
     background: rgba(255, 152, 0, 0.18);
     color: #ff9800;
+  }
+
+  &.off {
+    background: transparent;
+    border: 1px solid var(--border-color);
   }
 }
 
