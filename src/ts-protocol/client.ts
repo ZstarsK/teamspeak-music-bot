@@ -86,6 +86,17 @@ export function isRemovedByServer(
   return event.reasonID === REASON_KICKED_FROM_SERVER || event.reasonID === REASON_BANNED;
 }
 
+/** TS error 2568: the server refuses the command for this client's permissions. */
+export const TS_ERROR_INSUFFICIENT_PERMISSIONS = "2568";
+
+/** True for a refusal that retrying cannot change. */
+export function isPermissionDenied(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if ((err as { id?: unknown }).id === TS_ERROR_INSUFFICIENT_PERMISSIONS) return true;
+  const message = (err as { message?: unknown }).message;
+  return typeof message === "string" && message.includes(`id=${TS_ERROR_INSUFFICIENT_PERMISSIONS}`);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -404,6 +415,16 @@ export class TS3Client extends EventEmitter {
         return;
       } catch (err) {
         lastError = err;
+        if (isPermissionDenied(err)) {
+          // Listing channels and moving need permissions a plain bot may
+          // lack on purpose. The login already asked the server for this
+          // channel (client_default_channel), so stay where it put us.
+          this.logger.info(
+            { channelName: requestedName, cid: this.client?.channelID().toString() },
+            "No permission to look up or join the channel; staying where the login placed the bot",
+          );
+          return;
+        }
         this.logger.warn(
           { err, channelName: requestedName, attempt: attempt + 1 },
           "Failed to join channel, will retry if attempts remain",
