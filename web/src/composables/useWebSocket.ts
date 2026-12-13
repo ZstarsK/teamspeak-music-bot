@@ -1,6 +1,7 @@
 import { ref, onUnmounted } from 'vue';
 import { usePlayerStore } from '../stores/player.js';
 import { getWebSocketUrl } from '../lib/base.js';
+import { handleControlResult, setControlSocket } from '../lib/control-socket.js';
 
 export function useWebSocket() {
   const connected = ref(false);
@@ -8,14 +9,16 @@ export function useWebSocket() {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   function connect() {
-    ws = new WebSocket(getWebSocketUrl('/ws'));
+    const socket = new WebSocket(getWebSocketUrl('/ws'));
+    ws = socket;
 
-    ws.onopen = () => {
+    socket.onopen = () => {
       connected.value = true;
+      setControlSocket(socket);
       console.log('WebSocket connected');
     };
 
-    ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
       const data = JSON.parse(event.data);
       const store = usePlayerStore();
 
@@ -29,10 +32,13 @@ export function useWebSocket() {
           store.updateBotStatus(data.botId, data.status);
           if (data.queue) {
             store.setQueue(data.botId, data.queue);
-          } else {
+          } else if (!data.queueUnchanged) {
             // Queue not included in event; refresh for this specific bot
             store.fetchQueueForBot(data.botId);
           }
+          break;
+        case 'controlResult':
+          handleControlResult(data);
           break;
         case 'botConnected':
           store.updateBotStatus(data.botId, data.status);
@@ -67,14 +73,15 @@ export function useWebSocket() {
       }
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
       connected.value = false;
+      setControlSocket(null);
       // Reconnect after 3 seconds
       reconnectTimer = setTimeout(connect, 3000);
     };
 
-    ws.onerror = () => {
-      ws?.close();
+    socket.onerror = () => {
+      socket.close();
     };
   }
 

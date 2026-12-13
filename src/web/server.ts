@@ -9,7 +9,7 @@ import type { NeteaseProvider } from "../music/netease.js";
 import type { QQMusicProvider } from "../music/qq.js";
 import type { SpotifyProvider } from "../music/spotify.js";
 import type { BotDatabase } from "../data/database.js";
-import type { BotConfig } from "../data/config.js";
+import { getConfiguredMaxVolume, type BotConfig } from "../data/config.js";
 import type { Logger } from "../logger.js";
 import type { CookieStore } from "../music/auth.js";
 import { createBotRouter } from "./api/bot.js";
@@ -41,6 +41,10 @@ export interface WebServer {
 export function createWebServer(options: WebServerOptions): WebServer {
   const app = express();
   const server = http.createServer(app);
+  // A reverse proxy far away (one round trip is ~0.26 s) keeps connections
+  // open for reuse; Node's 5 s default closes them between clicks.
+  server.keepAliveTimeout = 310_000;
+  server.headersTimeout = 320_000;
   const logger = options.logger.child({ component: "web" });
 
   if (options.config.trustProxy) {
@@ -135,7 +139,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
   wss.on("error", (err) => {
     logger.error({ err }, "WebSocket server error");
   });
-  const cleanupWs = setupWebSocket(wss, options.botManager, logger);
+  const cleanupWs = setupWebSocket(wss, options.botManager, logger, {
+    // Read per control: the settings page can change it while running.
+    maxVolume: () => getConfiguredMaxVolume(options.config),
+  });
 
   return {
     async start(): Promise<void> {
