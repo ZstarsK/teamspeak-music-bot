@@ -36,6 +36,13 @@ const MAX_CAPTURE_RESTARTS = 3;
 const RECOVERY_GIVE_UP_MS = 45_000;
 const RECONNECT_DELAY_MS = 2_000;
 const PLAYBACK_VOLUME = 100;
+/**
+ * PulseAudio latency asked for by the capture; the null sink then renders in
+ * blocks this size. 20 ms blocks arrive within ~25 ms of each other (p99 27,
+ * max 45 over 3 minutes), so the player's 80 ms live buffer never ran dry.
+ * Soloist writes about 1 s ahead into its stream, so it is never starved.
+ */
+export const SOLOIST_CAPTURE_LATENCY_MS = 20;
 
 export type SoloistPlaybackStatus = "idle" | "playing" | "paused" | "buffering";
 
@@ -440,7 +447,7 @@ function spawnParecCapture(config: BotConfig, logger: Logger): SoloistCapture {
       `--rate=${SOLOIST_SAMPLE_RATE}`,
       "--channels=2",
       "--raw",
-      "--latency-msec=60",
+      `--latency-msec=${SOLOIST_CAPTURE_LATENCY_MS}`,
     ],
     {
       env: { ...process.env, PULSE_SERVER: config.spotifySoloistPulseServer || SOLOIST_DEFAULT_PULSE_SERVER },

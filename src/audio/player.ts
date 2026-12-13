@@ -107,11 +107,12 @@ const PCM_SAMPLE_BLOCK_BYTES = 4; // 16-bit stereo
 const ENCODED_STREAM_INITIAL_BUFFER_BYTES = PCM_FRAME_BYTES * 50; // 1s of decoded 48kHz stereo PCM
 const ENCODED_STREAM_REBUFFER_BYTES = PCM_FRAME_BYTES * 75; // 1.5s of decoded 48kHz stereo PCM
 /**
- * Held before sending from a live PCM source. A PulseAudio capture arrives
- * in 60 ms bursts that can be ~20 ms late; with only what one burst brings,
- * a late one leaves a 20 ms frame with nothing to send.
+ * Held before sending from a live PCM source. The Soloist capture arrives in
+ * 20 ms blocks up to ~25 ms late (45 ms at worst in a 3-minute run); with
+ * only one block on hand, a late one leaves a frame with nothing to send.
+ * 80 ms kept at least a frame in reserve throughout that run.
  */
-const LIVE_PCM_JITTER_BUFFER_BYTES = PCM_FRAME_BYTES * 6; // 120ms
+const LIVE_PCM_JITTER_BUFFER_BYTES = PCM_FRAME_BYTES * 4; // 80ms
 /** Gains this close to 1 pass the PCM through unscaled. */
 const UNITY_GAIN = 0.999;
 const ENCODED_STREAM_NO_DATA_TIMEOUT_MS = 15_000;

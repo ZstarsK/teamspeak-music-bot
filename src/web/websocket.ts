@@ -5,6 +5,9 @@ import type { Logger } from "../logger.js";
 import { DEFAULT_MAX_VOLUME } from "../data/config.js";
 import { runPlayerControl } from "./player-control.js";
 
+/** How often a playing bot's position goes out, to keep progress bars true. */
+export const ELAPSED_PUSH_INTERVAL_MS = 3_000;
+
 export interface WebSocketOptions {
   /** Upper bound for volume controls, as for the HTTP player API. */
   maxVolume?: () => number;
@@ -194,6 +197,18 @@ export function setupWebSocket(
     }
   }
 
+  // Pages interpolate the position between these; one small message per
+  // playing bot replaces each page polling it over HTTP.
+  const elapsedTimer = setInterval(() => {
+    if (clients.size === 0) return;
+    for (const { bot } of attachedBots.values()) {
+      const status = bot.getStatus();
+      if (!status.playing) continue;
+      broadcast({ type: "elapsed", botId: bot.id, elapsed: status.elapsed });
+    }
+  }, ELAPSED_PUSH_INTERVAL_MS);
+  elapsedTimer.unref?.();
+
   // Safety net: periodically re-check in case any bot was missed
   const intervalId = setInterval(() => {
     reconcileAttachedBots();
@@ -203,6 +218,7 @@ export function setupWebSocket(
 
   return () => {
     clearInterval(intervalId);
+    clearInterval(elapsedTimer);
     botManager.removeListener("botInstance", onBotInstance);
     botManager.removeListener("botInstanceRemoved", onBotInstanceRemoved);
     // Clean up all attached listeners (detach from stored bot refs, not live map)

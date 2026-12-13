@@ -40,6 +40,9 @@ export function useWebSocket() {
         case 'controlResult':
           handleControlResult(data);
           break;
+        case 'elapsed':
+          store.applyServerElapsed(data.botId, data.elapsed);
+          break;
         case 'botConnected':
           store.updateBotStatus(data.botId, data.status);
           break;

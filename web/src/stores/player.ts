@@ -297,6 +297,18 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
+    /** The server's periodic position for a playing bot (over the WebSocket). */
+    applyServerElapsed(botId: string, elapsed: unknown) {
+      const bot = this.bots.find((b) => b.id === botId);
+      // Sent before a pause this page already shows: keep the frozen position.
+      if (!bot || !bot.playing || bot.paused || typeof elapsed !== 'number' || !Number.isFinite(elapsed)) return;
+      this._setTiming(botId, {
+        serverElapsed: elapsed,
+        serverSyncTime: Date.now(),
+        wasPlaying: true,
+      });
+    },
+
     /** Poll server for real elapsed time for active bot */
     async syncElapsed() {
       if (!this.activeBotId || !this.isPlaying) return;

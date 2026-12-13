@@ -1,5 +1,5 @@
 <template>
-  <div class="queue-panel" :class="{ open }">
+  <div class="queue-panel" :class="{ open }" @transitionend.self="onPanelTransitionEnd">
     <div class="queue-header">
       <h3 class="queue-title">播放队列</h3>
       <span class="queue-count">{{ botQueue.length }} 首</span>
@@ -12,7 +12,7 @@
       队列为空
     </div>
 
-    <div v-else class="queue-list">
+    <div v-else-if="listRendered" class="queue-list">
       <div
         v-for="(song, i) in botQueue"
         :key="`${song.id}-${i}`"
@@ -34,7 +34,7 @@
 </template>
 
 <script setup lang="ts">
-import { watch, computed } from 'vue';
+import { watch, computed, ref } from 'vue';
 import { Icon } from '@iconify/vue';
 import axios from 'axios';
 import { usePlayerStore } from '../stores/player.js';
@@ -51,10 +51,20 @@ defineEmits<{
 const store = usePlayerStore();
 const botQueue = computed(() => store.queue);
 
+// The list (hundreds of rows with covers) exists only while the panel is
+// open or sliding shut, so a closed panel costs nothing on queue updates.
+const listRendered = ref(props.open);
+
 // Fetch queue when panel opens
 watch(() => props.open, (isOpen) => {
-  if (isOpen) store.fetchQueue();
+  if (!isOpen) return;
+  listRendered.value = true;
+  store.fetchQueue();
 });
+
+function onPanelTransitionEnd(e: TransitionEvent) {
+  if (e.propertyName === 'right' && !props.open) listRendered.value = false;
+}
 
 async function playAtIndex(index: number) {
   await store.playAtIndex(index);

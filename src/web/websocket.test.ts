@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { setupWebSocket } from "./websocket.js";
+import { ELAPSED_PUSH_INTERVAL_MS, setupWebSocket } from "./websocket.js";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } } as any;
 
@@ -9,8 +9,10 @@ function setup() {
   const bot = Object.assign(new EventEmitter(), {
     id: "bot1",
     volume: 10,
+    playing: false,
+    elapsed: 0,
     getStatus() {
-      return { id: "bot1", volume: bot.volume };
+      return { id: "bot1", volume: bot.volume, playing: bot.playing, elapsed: bot.elapsed };
     },
     getQueue() {
       return queue.map((song) => ({ ...song }));
@@ -112,5 +114,29 @@ describe("setupWebSocket player controls", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(received).toHaveLength(1); // only the init message
     cleanup();
+  });
+});
+
+describe("setupWebSocket position updates", () => {
+  it("sends a playing bot's position every few seconds, and nothing while it is stopped", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bot, received, cleanup } = setup();
+      await vi.advanceTimersByTimeAsync(ELAPSED_PUSH_INTERVAL_MS);
+      expect(received.filter((m) => m.type === "elapsed")).toHaveLength(0);
+
+      bot.playing = true;
+      bot.elapsed = 42.5;
+      await vi.advanceTimersByTimeAsync(ELAPSED_PUSH_INTERVAL_MS);
+      expect(received.at(-1)).toEqual({ type: "elapsed", botId: "bot1", elapsed: 42.5 });
+      expect(JSON.stringify(received.at(-1)).length).toBeLessThan(80);
+
+      cleanup();
+      const count = received.length;
+      await vi.advanceTimersByTimeAsync(ELAPSED_PUSH_INTERVAL_MS * 2);
+      expect(received).toHaveLength(count);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

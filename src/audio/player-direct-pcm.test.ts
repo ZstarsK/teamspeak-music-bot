@@ -153,7 +153,7 @@ describe("AudioPlayer direct 48 kHz PCM", () => {
     player.stop({ skipCleanup: true });
   });
 
-  it("holds live PCM until 120 ms is buffered, and again after every flush", async () => {
+  it("holds live PCM until 80 ms is buffered, and again after every flush", async () => {
     vi.useFakeTimers();
     const player = new AudioPlayer(logger);
     const input = new PassThrough();
@@ -161,10 +161,10 @@ describe("AudioPlayer direct 48 kHz PCM", () => {
     player.on("frame", (frame: Buffer) => frames.push(frame));
     player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
 
-    input.write(tone(3)); // one 60 ms burst from parec
+    input.write(tone(3)); // 60 ms of audio: not yet enough
     await vi.advanceTimersByTimeAsync(100);
     expect(frames).toHaveLength(0);
-    input.write(tone(3));
+    input.write(tone(1));
     await vi.advanceTimersByTimeAsync(30);
     expect(frames.length).toBeGreaterThan(0);
 
@@ -173,13 +173,13 @@ describe("AudioPlayer direct 48 kHz PCM", () => {
     input.write(tone(3));
     await vi.advanceTimersByTimeAsync(100);
     expect(frames).toHaveLength(beforeRefill);
-    input.write(tone(3));
+    input.write(tone(1));
     await vi.advanceTimersByTimeAsync(30);
     expect(frames.length).toBeGreaterThan(beforeRefill);
     player.stop({ skipCleanup: true });
   });
 
-  it("keeps a steady 50 frames a second when 60 ms bursts arrive up to 40 ms late", async () => {
+  it("keeps a steady 50 frames a second when 20 ms blocks arrive up to 40 ms late", async () => {
     vi.useFakeTimers();
     const player = new AudioPlayer(logger);
     const input = new PassThrough();
@@ -189,16 +189,24 @@ describe("AudioPlayer direct 48 kHz PCM", () => {
     player.on("speechEnd", () => speechEnds++);
     player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
 
-    // Bursts every 60 ms, every third one 40 ms late (the next on time again).
-    for (let burst = 0; burst < 50; burst++) {
-      const lateMs = burst % 3 === 2 ? 40 : 0;
-      await vi.advanceTimersByTimeAsync(lateMs);
-      input.write(tone(3));
-      await vi.advanceTimersByTimeAsync(60 - lateMs);
+    // One 20 ms block every 20 ms, except that in every ten, blocks 5 and 6
+    // are held back and arrive together with block 7 (40 and 20 ms late).
+    const BLOCKS = 300;
+    const arrivals = Array.from({ length: BLOCKS }, (_, k) =>
+      k % 10 === 5 || k % 10 === 6 ? 20 * (k - (k % 10) + 7) : 20 * k,
+    );
+    let now = 0;
+    for (const at of arrivals) {
+      if (at > now) {
+        await vi.advanceTimersByTimeAsync(at - now);
+        now = at;
+      }
+      input.write(tone(1));
     }
+    await vi.advanceTimersByTimeAsync(20);
 
     expect(speechEnds).toBe(0); // never ran dry
-    expect(frames).toBeGreaterThanOrEqual(50 * 3 - 8);
+    expect(frames).toBeGreaterThanOrEqual(BLOCKS - 6);
     player.stop({ skipCleanup: true });
     expect(speechEnds).toBe(1);
   });
