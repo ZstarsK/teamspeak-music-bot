@@ -11,6 +11,9 @@ export interface DuckingSettings {
 export const SPOTIFY_LIBRESPOT_AUTH_MODES = ["access-token", "credentials-cache"] as const;
 export type SpotifyLibrespotAuthMode = typeof SPOTIFY_LIBRESPOT_AUTH_MODES[number];
 
+export const SPOTIFY_PLAYBACK_BACKENDS = ["librespot", "soloist"] as const;
+export type SpotifyPlaybackBackendName = typeof SPOTIFY_PLAYBACK_BACKENDS[number];
+
 export const DEFAULT_MAX_VOLUME = 20;
 export const MAX_VOLUME_CONFIG_MIN = 1;
 export const MAX_VOLUME_CONFIG_MAX = 100;
@@ -58,6 +61,25 @@ export interface BotConfig {
   spotifyLibrespotPath: string;
   spotifyDeviceName: string;
   spotifyLibrespotAuthMode: SpotifyLibrespotAuthMode;
+  // "librespot" spawns librespot per bot. "soloist" drives an already running
+  // Spotify Soloist (official headless client) over its WebSocket API and
+  // captures its audio from a PulseAudio sink monitor.
+  spotifyPlaybackBackend: SpotifyPlaybackBackendName;
+  spotifySoloistWsUrl: string;
+  spotifySoloistPulseServer: string;
+  spotifySoloistPulseSource: string;
+  spotifySoloistParecPath: string;
+  // Expected packet loss (0-100) between the bot and the TS server. Makes the
+  // Opus encoder produce frames that recover faster after a lost packet.
+  // 0 = libopus defaults.
+  voicePacketLossPercent: number;
+  // Opus bitrate for the bot's audio, in kbps, sent as constant bitrate.
+  // 32-192: 192 is the most a TeamSpeak voice packet holds. 0 = libopus
+  // automatic VBR (about 99 kbps for stereo music).
+  voiceBitrateKbps: number;
+  // Reconnect automatically (and resume the current song) after an
+  // unexpected TS disconnect such as a network outage.
+  autoReconnect: boolean;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -83,6 +105,14 @@ export function getDefaultConfig(): BotConfig {
     spotifyLibrespotPath: "librespot",
     spotifyDeviceName: "TSMusicBot Spotify",
     spotifyLibrespotAuthMode: "access-token",
+    spotifyPlaybackBackend: "librespot",
+    spotifySoloistWsUrl: "ws://127.0.0.1:9090",
+    spotifySoloistPulseServer: "unix:/run/tsbot-pulse/native",
+    spotifySoloistPulseSource: "soloist_sink.monitor",
+    spotifySoloistParecPath: "parec",
+    voicePacketLossPercent: 10,
+    voiceBitrateKbps: 160,
+    autoReconnect: true,
   };
 }
 
@@ -102,6 +132,12 @@ export function getConfiguredSpotifyLibrespotAuthMode(
 ): SpotifyLibrespotAuthMode {
   const raw = config?.spotifyLibrespotAuthMode;
   return raw === "credentials-cache" ? raw : "access-token";
+}
+
+export function getConfiguredSpotifyPlaybackBackend(
+  config?: Partial<BotConfig> | null,
+): SpotifyPlaybackBackendName {
+  return config?.spotifyPlaybackBackend === "soloist" ? "soloist" : "librespot";
 }
 
 export function loadConfig(path: string): BotConfig {

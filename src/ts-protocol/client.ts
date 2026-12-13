@@ -68,6 +68,22 @@ export interface TS3VoiceData {
 
 const CHANNEL_JOIN_RETRY_DELAYS_MS = [0, 400, 1200];
 
+// TS3 notifyclientleftview reason ids
+const REASON_KICKED_FROM_SERVER = 5;
+const REASON_BANNED = 6;
+
+/**
+ * True when our own client left because an admin kicked or banned it, as
+ * opposed to a timeout or server shutdown (which should be reconnected).
+ */
+export function isRemovedByServer(
+  event: { id: number; reasonID: number },
+  ownClientId: number,
+): boolean {
+  if (ownClientId === 0 || Number(event.id) !== ownClientId) return false;
+  return event.reasonID === REASON_KICKED_FROM_SERVER || event.reasonID === REASON_BANNED;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -283,6 +299,11 @@ export class TS3Client extends EventEmitter {
       this.logger.warn({ err: err?.message }, "Connection closed");
       this.clientId = 0;
       this.emit("disconnected");
+    });
+
+    this.client.on("clientLeave", (event: { id: number; reasonID: number; reasonMsg: string }) => {
+      if (!isRemovedByServer(event, this.clientId)) return;
+      this.emit("removedByServer", { reasonID: event.reasonID, reasonMsg: event.reasonMsg });
     });
 
     this.client.on("clientEnter", (info: ClientInfo) => {

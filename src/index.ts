@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, saveConfig } from "./data/config.js";
 import { createDatabase } from "./data/database.js";
+import { createQueueStore } from "./data/queue-store.js";
 import { createLogger } from "./logger.js";
 import { createApiServerManager } from "./music/api-server.js";
 import { NeteaseProvider } from "./music/netease.js";
@@ -20,6 +21,7 @@ const DB_PATH = path.join(DATA_DIR, "tsmusicbot.db");
 const LOG_DIR = path.join(DATA_DIR, "logs");
 const COOKIE_DIR = path.join(DATA_DIR, "cookies");
 const SPOTIFY_CACHE_DIR = path.join(DATA_DIR, "spotify-librespot");
+const QUEUE_STATE_DIR = path.join(DATA_DIR, "queues");
 const STATIC_DIR = path.join(ROOT_DIR, "web", "dist");
 
 async function main() {
@@ -115,6 +117,7 @@ async function main() {
     logger,
     spotifyProvider,
     SPOTIFY_CACHE_DIR,
+    createQueueStore(QUEUE_STATE_DIR, logger),
   );
   await botManager.loadSavedBots();
 

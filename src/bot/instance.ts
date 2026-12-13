@@ -9,7 +9,8 @@ import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import type { MusicProvider } from "../music/provider.js";
 import type { SpotifyProvider } from "../music/spotify.js";
-import { SpotifyPlaybackEngine } from "../music/spotify-playback.js";
+import { SpotifyPlaybackEngine, type SpotifyPlaybackBackend } from "../music/spotify-playback.js";
+import { SoloistPlaybackEngine } from "../music/soloist-playback.js";
 import {
   parseCommand,
   isAdminCommand,
@@ -30,6 +31,7 @@ import {
   DUCKING_VOLUME_PERCENT_MAX,
   DUCKING_VOLUME_PERCENT_MIN,
   getConfiguredMaxVolume,
+  getConfiguredSpotifyPlaybackBackend,
   getDefaultDuckingSettings,
   type BotConfig,
   type DuckingSettings,
@@ -44,6 +46,48 @@ const TRACK_END_STALL_MS = 2000;
 const SPOTIFY_TRACK_END_GRACE_SECONDS = 0.35;
 const SPOTIFY_TRACK_END_STALL_MS = 15_000;
 const SPOTIFY_PROFILE_FIRST_FRAME_WAIT_MS = 15_000;
+
+/** Backoff between automatic reconnect attempts; the last value repeats forever. */
+export const RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
+const RECONNECT_ATTEMPT_TIMEOUT_MS = 20_000;
+/** Rewind a little on resume: the last seconds before the drop never reached listeners. */
+const RESUME_REWIND_SECONDS = 2;
+/** If the song was this close to its end, resume with the next song instead. */
+const RESUME_NEAR_END_SECONDS = 3;
+
+export function getReconnectDelayMs(attempt: number): number {
+  const last = RECONNECT_DELAYS_MS.length - 1;
+  const index = Number.isFinite(attempt) ? Math.max(0, Math.min(last, Math.floor(attempt))) : last;
+  return RECONNECT_DELAYS_MS[index]!;
+}
+
+export interface ResumePlan {
+  songId: string;
+  platform: string;
+  /** Where to restart the song, in seconds. */
+  positionSeconds: number;
+  /** The song was about to end: start the next one instead. */
+  advance: boolean;
+}
+
+/** Decide what to resume after an unexpected disconnect. Only active playback is resumed. */
+export function planResume(params: {
+  playerState: "idle" | "playing" | "paused";
+  song: { id: string; platform: string; duration: number } | null;
+  elapsed: number;
+}): ResumePlan | null {
+  if (params.playerState !== "playing" || !params.song) return null;
+  const elapsed = Number.isFinite(params.elapsed) && params.elapsed > 0 ? params.elapsed : 0;
+  const duration = params.song.duration;
+  const nearEnd =
+    Number.isFinite(duration) && duration > 0 && elapsed >= duration - RESUME_NEAR_END_SECONDS;
+  return {
+    songId: params.song.id,
+    platform: params.song.platform,
+    positionSeconds: nearEnd ? 0 : Math.max(0, elapsed - RESUME_REWIND_SECONDS),
+    advance: nearEnd,
+  };
+}
 
 export function shouldForceTrackAdvance(params: {
   playerState: "idle" | "playing" | "paused";
@@ -115,6 +159,8 @@ export interface BotStatus {
   duckingThresholdDb: number;
   duckingActive: boolean;
   duckingActivity: DuckingActivityStatus | null;
+  /** True while an automatic reconnect is pending or in progress. */
+  reconnecting: boolean;
 }
 
 export interface DuckingActivityStatus {
@@ -145,7 +191,7 @@ export class BotInstance extends EventEmitter {
   private bilibiliProvider: MusicProvider;
   private youtubeProvider: MusicProvider;
   private spotifyProvider: SpotifyProvider | null = null;
-  private spotifyPlayback: SpotifyPlaybackEngine | null = null;
+  private spotifyPlayback: SpotifyPlaybackBackend | null = null;
   private database: BotDatabase;
   private config: BotConfig;
   private logger: Logger;
@@ -165,6 +211,15 @@ export class BotInstance extends EventEmitter {
   private duckingSettings: DuckingSettings;
   private duckingDetector: DuckingDetector;
   private profileUpdateToken = 0;
+  // Auto-reconnect: armed after a successful connect, disarmed by an explicit
+  // disconnect() or when the server kicks/bans the bot.
+  private autoReconnectArmed = false;
+  private removedByServer = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectInFlight = false;
+  private reconnectAttempt = 0;
+  private pendingResume: ResumePlan | null = null;
+  private idlePollerGeneration = 0;
 
   constructor(options: BotInstanceOptions) {
     super();
@@ -185,8 +240,17 @@ export class BotInstance extends EventEmitter {
     this.duckingDetector = new DuckingDetector({ logger: this.logger });
     this.player = new AudioPlayer(this.logger, {
       maxVolume: getConfiguredMaxVolume(this.config),
+      packetLossPercent: this.config.voicePacketLossPercent,
+      voiceBitrateKbps: this.config.voiceBitrateKbps,
     });
-    if (this.spotifyProvider && options.spotifyCacheDir) {
+    if (this.spotifyProvider && getConfiguredSpotifyPlaybackBackend(this.config) === "soloist") {
+      const spotifyProvider = this.spotifyProvider;
+      this.spotifyPlayback = new SoloistPlaybackEngine(
+        (songId) => spotifyProvider.getTrackUri(songId),
+        this.config,
+        this.logger,
+      );
+    } else if (this.spotifyProvider && options.spotifyCacheDir) {
       this.spotifyPlayback = new SpotifyPlaybackEngine(
         this.spotifyProvider,
         this.config,
@@ -238,6 +302,18 @@ export class BotInstance extends EventEmitter {
     });
 
     this.tsClient.on("disconnected", () => {
+      // Remember what was playing before the cleanup below stops the
+      // player, so an automatic reconnect can pick the song back up.
+      if (this.shouldAutoReconnect()) {
+        const plan = planResume({
+          playerState: this.player.getState(),
+          song: this.queue.current(),
+          elapsed: this.player.getElapsed(),
+        });
+        // Keep an earlier plan when a failed reconnect attempt disconnects
+        // again (the player is already idle by then).
+        if (plan) this.pendingResume = plan;
+      }
       // Always reset local state — covers the case where connect() never
       // completed (hanging handshake → 60s library idle timeout) and
       // this.connected was never flipped to true. Previously this handler
@@ -252,9 +328,23 @@ export class BotInstance extends EventEmitter {
       this.spotifyPlayback?.shutdown();
       // Only emit externally once per lifecycle so clients don't see a
       // duplicate "disconnected" after an explicit disconnect() call.
-      if (this.disconnectEmitted) return;
-      this.disconnectEmitted = true;
-      this.emit("disconnected");
+      if (!this.disconnectEmitted) {
+        this.disconnectEmitted = true;
+        this.emit("disconnected");
+      }
+      // A reconnect attempt in flight schedules its own retry.
+      if (!this.reconnectInFlight) {
+        this.scheduleReconnect("connection lost");
+      }
+    });
+
+    this.tsClient.on("removedByServer", (info: { reasonID: number; reasonMsg: string }) => {
+      // Kicked from the server or banned: respect the admin and stay offline
+      // until someone starts the bot again.
+      this.removedByServer = true;
+      this.pendingResume = null;
+      this.clearReconnectTimer();
+      this.logger.warn(info, "Removed from server by an admin; auto-reconnect disabled until manual start");
     });
 
     this.tsClient.on("connected", () => {
@@ -273,6 +363,9 @@ export class BotInstance extends EventEmitter {
 
   async connect(): Promise<void> {
     this.disconnectEmitted = false;
+    // A manual start clears an earlier kick/ban; reconnect attempts never
+    // get here once removedByServer is set.
+    this.removedByServer = false;
     await this.tsClient.connect();
     // Race guard: if disconnect() was called while the handshake was
     // awaiting, don't flip connected back to true — that would leave the
@@ -282,11 +375,125 @@ export class BotInstance extends EventEmitter {
       throw new Error("Connect aborted by concurrent disconnect");
     }
     this.connected = true;
+    this.autoReconnectArmed = true;
     this.profileManager.onConnect();
     this.emit("connected");
   }
 
+  /**
+   * Keep trying to connect in the background, e.g. when the initial
+   * auto-start failed because the network or TS server wasn't up yet.
+   */
+  armAutoReconnect(reason: string): void {
+    if (this.connected) return;
+    this.autoReconnectArmed = true;
+    this.scheduleReconnect(reason);
+  }
+
+  isReconnecting(): boolean {
+    return this.reconnectTimer !== null || this.reconnectInFlight;
+  }
+
+  private shouldAutoReconnect(): boolean {
+    return this.autoReconnectArmed && this.config.autoReconnect !== false && !this.removedByServer;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(reason: string): void {
+    if (this.reconnectTimer || this.connected || !this.shouldAutoReconnect()) return;
+    const delayMs = getReconnectDelayMs(this.reconnectAttempt);
+    this.logger.warn(
+      {
+        reason,
+        attempt: this.reconnectAttempt + 1,
+        delayMs,
+        resumeSongId: this.pendingResume?.songId,
+        resumeAt: this.pendingResume?.positionSeconds,
+      },
+      "Scheduling TeamSpeak reconnect",
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect();
+    }, delayMs);
+    this.emit("stateChange");
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (this.connected || this.reconnectInFlight || !this.shouldAutoReconnect()) return;
+    this.reconnectInFlight = true;
+    this.reconnectAttempt++;
+    const attempt = this.reconnectAttempt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`reconnect timeout after ${RECONNECT_ATTEMPT_TIMEOUT_MS}ms`)),
+          RECONNECT_ATTEMPT_TIMEOUT_MS,
+        );
+      });
+      await Promise.race([this.connect(), timeout]);
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      this.reconnectInFlight = false;
+      if (!this.shouldAutoReconnect()) return; // stopped or kicked meanwhile
+      this.logger.warn({ err, attempt }, "TeamSpeak reconnect attempt failed");
+      // Drop the half-open session so the next attempt starts clean.
+      this.tsClient.disconnect();
+      this.scheduleReconnect("reconnect attempt failed");
+      return;
+    }
+    if (timer) clearTimeout(timer);
+    this.reconnectInFlight = false;
+    this.reconnectAttempt = 0;
+    this.logger.info({ attempt }, "Reconnected to TeamSpeak");
+    try {
+      await this.resumeAfterReconnect();
+    } catch (err) {
+      this.logger.error({ err }, "Failed to resume playback after reconnect");
+    }
+  }
+
+  private async resumeAfterReconnect(): Promise<void> {
+    const plan = this.pendingResume;
+    this.pendingResume = null;
+    if (!plan || !this.connected) return;
+    const current = this.queue.current();
+    if (!current || current.id !== plan.songId || current.platform !== plan.platform) {
+      this.logger.info({ plan }, "Queue changed while disconnected; not resuming");
+      return;
+    }
+    if (this.player.getState() !== "idle" || this.isAdvancing) return; // already playing again
+    if (plan.advance) {
+      this.logger.info({ songId: plan.songId }, "Song was ending when the connection dropped; playing next");
+      await this.playNext();
+      return;
+    }
+    this.logger.info(
+      { songId: current.id, name: current.name, positionSeconds: plan.positionSeconds },
+      "Resuming playback after reconnect",
+    );
+    const started = await this.resolveAndPlay(current, {
+      startAtSeconds: plan.positionSeconds,
+      resumed: true,
+    });
+    if (!started && this.connected) {
+      await this.playNext();
+    }
+  }
+
   disconnect(): void {
+    // Explicit stop: no auto-reconnect until the next successful connect().
+    this.autoReconnectArmed = false;
+    this.clearReconnectTimer();
+    this.pendingResume = null;
+    this.reconnectAttempt = 0;
     this._cancelIdleTimer();
     this.stopDuckingMonitor();
     this.lastVoicePacketAt = 0;
@@ -310,9 +517,11 @@ export class BotInstance extends EventEmitter {
   }
 
   private _startIdlePoller(): void {
-    // 每 30 秒检查一次频道人数
+    // 每 30 秒检查一次频道人数。重连后会再次调用，用 generation 让旧的轮询退出，
+    // 避免每次重连都多出一个轮询循环。
+    const generation = ++this.idlePollerGeneration;
     const poll = async () => {
-      if (!this.connected) return;
+      if (!this.connected || generation !== this.idlePollerGeneration) return;
       try {
         const clients = await this.tsClient.getClientsInChannel();
         const userCount = clients.length - 1; // 排除 bot 自身
@@ -628,11 +837,18 @@ export class BotInstance extends EventEmitter {
   }
 
   /** Resolve URL for a song and start playing it. Skips to next if URL fails. */
-  async resolveAndPlay(song: QueuedSong): Promise<boolean> {
+  async resolveAndPlay(
+    song: QueuedSong,
+    options: { startAtSeconds?: number; resumed?: boolean } = {},
+  ): Promise<boolean> {
     if (!this.connected) {
       this.logger.warn({ songId: song.id, name: song.name }, "resolveAndPlay called on disconnected bot — skipping");
       return false;
     }
+    const startAtSeconds =
+      Number.isFinite(options.startAtSeconds) && (options.startAtSeconds ?? 0) > 0
+        ? options.startAtSeconds!
+        : 0;
     // Clear any accumulated skip votes — every fresh track starts with a
     // clean slate, regardless of which code path loaded it (cmdPlay,
     // cmdPlaylist, cmdAlbum, cmdFm, trackEnd auto-advance, etc.).
@@ -647,15 +863,25 @@ export class BotInstance extends EventEmitter {
           this.logger.debug("Spotify track ended, advancing queue");
           return this.playNext();
         });
-        this.database.addPlayHistory({
-          botId: this.id,
-          songId: song.id,
-          songName: song.name,
-          artist: song.artist,
-          album: song.album,
-          platform: song.platform,
-          coverUrl: song.coverUrl,
-        });
+        if (startAtSeconds > 1) {
+          try {
+            await this.spotifyPlayback.seek(startAtSeconds);
+          } catch (err) {
+            // Playing from the start beats not playing at all.
+            this.logger.warn({ err, songId: song.id, startAtSeconds }, "Spotify resume seek failed; playing from start");
+          }
+        }
+        if (!options.resumed) {
+          this.database.addPlayHistory({
+            botId: this.id,
+            songId: song.id,
+            songName: song.name,
+            artist: song.artist,
+            album: song.album,
+            platform: song.platform,
+            coverUrl: song.coverUrl,
+          });
+        }
         this.scheduleSpotifyProfileUpdateAfterAudioStarts(song);
         this.emit("stateChange");
         return true;
@@ -678,16 +904,18 @@ export class BotInstance extends EventEmitter {
         return false;
       }
       song.url = url;
-      this.player.play(url);
-      this.database.addPlayHistory({
-        botId: this.id,
-        songId: song.id,
-        songName: song.name,
-        artist: song.artist,
-        album: song.album,
-        platform: song.platform,
-        coverUrl: song.coverUrl,
-      });
+      this.player.play(url, startAtSeconds);
+      if (!options.resumed) {
+        this.database.addPlayHistory({
+          botId: this.id,
+          songId: song.id,
+          songName: song.name,
+          artist: song.artist,
+          album: song.album,
+          platform: song.platform,
+          coverUrl: song.coverUrl,
+        });
+      }
       // Update bot presence (fire-and-forget — never blocks playback)
       this.profileUpdateToken++;
       this.profileManager.onSongChange(song).catch((err) => {
@@ -786,7 +1014,15 @@ export class BotInstance extends EventEmitter {
     return "Paused";
   }
 
-  private cmdResume(): string {
+  private async cmdResume(): Promise<string> {
+    // Nothing loaded (fresh start with a restored queue, or the last track
+    // failed): start the queue's current song instead of resuming silence.
+    const current = this.queue.current();
+    if (this.player.getState() === "idle" && current) {
+      await this.resolveAndPlay(current);
+      this.emit("stateChange");
+      return `Now playing: ${current.name} - ${current.artist}`;
+    }
     this.player.resume();
     if (this.queue.current()?.platform === "spotify") {
       this.spotifyPlayback?.resume().catch((err) => {
@@ -1138,6 +1374,7 @@ export class BotInstance extends EventEmitter {
       duckingThresholdDb: this.duckingSettings.thresholdDb,
       duckingActive: this.duckingActive,
       duckingActivity: this.getDuckingActivity(),
+      reconnecting: this.isReconnecting(),
     };
   }
 

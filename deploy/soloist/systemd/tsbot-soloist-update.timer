@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check for a new Spotify Soloist build
+
+[Timer]
+OnCalendar=*-*-* 05:10:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

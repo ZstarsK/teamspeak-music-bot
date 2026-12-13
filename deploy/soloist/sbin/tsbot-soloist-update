@@ -1,0 +1,83 @@
+#!/bin/bash
+# Keep Spotify Soloist current. Each build stops working about 90 days after
+# it was built (exit code 10), so a newer build must be installed in time.
+# Never restarts Soloist while it is playing, unless the running build is
+# about to expire or has already stopped.
+set -euo pipefail
+URL=https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz
+DEST=/opt/soloist
+UNIT=tsbot-soloist.service
+WS=127.0.0.1:9090
+FORCE_WITHIN_DAYS=3
+
+work=$(mktemp -d /var/tmp/soloist-update.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+
+build_date() { "$1" --version 2>/dev/null | grep -oE '\(20[0-9]{6}\)' | head -1 | tr -d '()'; }
+days_left() {
+  local d; d=$(build_date "$1") || return 1
+  [[ -n "$d" ]] || return 1
+  echo $(( 90 - ( $(date +%s) - $(date -d "$d" +%s) ) / 86400 ))
+}
+logged_in() { "$DEST/soloist" ctl -w "$WS" status 2>/dev/null | grep -q 'logged in: yes'; }
+
+curl -fsS --retry 3 --max-time 300 -o "$work/new.tar.gz" "$URL"
+new_sum=$(sha256sum "$work/new.tar.gz" | cut -d' ' -f1)
+old_sum=$(sha256sum "$DEST/soloist_release_x86_64.tar.gz" 2>/dev/null | cut -d' ' -f1 || true)
+unit_down=no
+systemctl is-active --quiet "$UNIT" || unit_down=yes
+
+if [[ "$new_sum" == "$old_sum" ]]; then
+  echo "Soloist is current: $("$DEST/soloist" --version | head -1); $(days_left "$DEST/soloist" || echo '?') days left"
+  if [[ $unit_down == yes ]]; then
+    echo "Soloist is not running; restarting it"
+    systemctl restart "$UNIT"
+  fi
+  exit 0
+fi
+
+# Unpack and sanity-check the new build before touching the live one.
+members=$(tar -tzf "$work/new.tar.gz")
+if grep -qvE '^[A-Za-z0-9._-]+$' <<<"$members" || ! grep -qx soloist <<<"$members"; then
+  echo "Unexpected archive layout; not installing" >&2
+  exit 1
+fi
+mkdir -m 755 "$work/x"
+tar -xzf "$work/new.tar.gz" -C "$work/x" --no-same-owner
+[[ -f "$work/x/soloist" && ! -L "$work/x/soloist" ]] || { echo "No soloist binary in archive" >&2; exit 1; }
+new_version=$(runuser -u tsbot-audio -- "$work/x/soloist" --version | head -1)
+[[ "$new_version" == soloist* ]] || { echo "New build does not run: $new_version" >&2; exit 1; }
+echo "New build available: $new_version (running: $("$DEST/soloist" --version | head -1))"
+
+left=$(days_left "$DEST/soloist" || echo 0)
+if [[ $unit_down == no && "${1:-}" != --force && "$left" -gt "$FORCE_WITHIN_DAYS" ]]; then
+  if "$DEST/soloist" ctl -w "$WS" now --json 2>/dev/null | grep -qE '"status" *: *"playing"'; then
+    echo "Soloist is playing; will install on a later run ($left days left on the current build)"
+    exit 0
+  fi
+fi
+
+rm -rf "$DEST.new"
+install -d -m 755 "$DEST.new"
+cp -a "$work/x/." "$DEST.new/"
+cp "$work/new.tar.gz" "$DEST.new/soloist_release_x86_64.tar.gz"
+rm -rf "$DEST.prev"
+mv "$DEST" "$DEST.prev"
+mv "$DEST.new" "$DEST"
+systemctl restart "$UNIT"
+
+for _ in $(seq 1 30); do
+  sleep 2
+  if logged_in; then
+    echo "Installed $new_version"
+    exit 0
+  fi
+done
+
+echo "New build did not log in; rolling back" >&2
+rm -rf "$DEST.failed"
+mv "$DEST" "$DEST.failed"
+mv "$DEST.prev" "$DEST"
+systemctl restart "$UNIT"
+exit 1

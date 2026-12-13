@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import {
   getConfiguredMaxVolume,
   getConfiguredSpotifyLibrespotAuthMode,
+  getConfiguredSpotifyPlaybackBackend,
   getDefaultConfig,
   loadConfig,
   saveConfig,
@@ -72,5 +73,13 @@ describe("config", () => {
     expect(getConfiguredSpotifyLibrespotAuthMode({ spotifyLibrespotAuthMode: "credentials-cache" })).toBe("credentials-cache");
     expect(getConfiguredSpotifyLibrespotAuthMode({ spotifyLibrespotAuthMode: "access-token" })).toBe("access-token");
     expect(getDefaultConfig().spotifyLibrespotAuthMode).toBe("access-token");
+  });
+
+  it("selects the Spotify playback backend, defaulting to librespot", () => {
+    expect(getConfiguredSpotifyPlaybackBackend({})).toBe("librespot");
+    expect(getConfiguredSpotifyPlaybackBackend({ spotifyPlaybackBackend: "soloist" })).toBe("soloist");
+    expect(getConfiguredSpotifyPlaybackBackend({ spotifyPlaybackBackend: "bogus" as never })).toBe("librespot");
+    expect(getDefaultConfig().spotifyPlaybackBackend).toBe("librespot");
+    expect(getDefaultConfig().voiceBitrateKbps).toBe(160);
   });
 });

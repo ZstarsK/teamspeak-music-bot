@@ -8,6 +8,7 @@ import type { MusicProvider } from "../music/provider.js";
 import type { SpotifyProvider } from "../music/spotify.js";
 import { YouTubeProvider } from "../music/youtube.js";
 import type { BotDatabase } from "../data/database.js";
+import type { QueueStore } from "../data/queue-store.js";
 import { getDefaultDuckingSettings, type BotConfig, type DuckingSettings } from "../data/config.js";
 import type { Logger } from "../logger.js";
 
@@ -91,6 +92,7 @@ export class BotManager extends EventEmitter {
     logger: Logger,
     spotifyProvider?: SpotifyProvider,
     spotifyCacheDir?: string,
+    private readonly queueStore: QueueStore | null = null,
   ) {
     super();
     this.neteaseProvider = neteaseProvider;
@@ -250,6 +252,7 @@ export class BotManager extends EventEmitter {
     //      disconnect call is a cheap no-op here.
     // Calling disconnect() is idempotent (disconnectEmitted guards event
     // emission), so this is safe in all states.
+    const queueSnapshot = oldBot.getQueueManager().snapshot();
     oldBot.disconnect();
 
     // Reload config from database so updated settings (channel, nickname, etc.) take effect
@@ -290,6 +293,8 @@ export class BotManager extends EventEmitter {
           thresholdDb: saved.duckingThresholdDb,
         },
       });
+      // A restart from the web UI keeps the queue the old instance had.
+      bot.getQueueManager().restore(queueSnapshot);
       this.bots.set(id, bot);
       this.emit("botInstance", bot);
       await connectWithTimeout(bot, 15_000, this.logger);
@@ -348,6 +353,7 @@ export class BotManager extends EventEmitter {
           thresholdDb: saved.duckingThresholdDb,
         },
       });
+      this.restoreSavedQueue(bot);
 
       this.bots.set(saved.id, bot);
       this.emit("botInstance", bot);
@@ -362,10 +368,17 @@ export class BotManager extends EventEmitter {
             "Auto-connected saved bot"
           );
         }).catch((err) => {
+          // Keep retrying in the background (network or TS server may not be
+          // up yet after a reboot) unless the bot was stopped or replaced
+          // while this attempt was running.
+          const stillWanted =
+            this.bots.get(saved.id) === bot &&
+            this.database.getBotInstances().find((i) => i.id === saved.id)?.autoStart;
           this.logger.error(
-            { err, botId: saved.id, name: saved.name },
-            "Failed to auto-connect bot (start manually from Settings)"
+            { err, botId: saved.id, name: saved.name, willRetry: Boolean(stillWanted) },
+            "Failed to auto-connect bot",
           );
+          if (stillWanted) bot.armAutoReconnect("initial auto-connect failed");
         });
 
         // Stagger connections to avoid overwhelming the TS server
@@ -391,8 +404,19 @@ export class BotManager extends EventEmitter {
     }
   }
 
+  /** Put back the queue saved at the last shutdown, without starting playback. */
+  private restoreSavedQueue(bot: BotInstance): void {
+    const saved = this.queueStore?.load(bot.id);
+    if (!saved) return;
+    const count = bot.getQueueManager().restore(saved);
+    if (count > 0) {
+      this.logger.info({ botId: bot.id, songs: count }, "Restored saved play queue");
+    }
+  }
+
   shutdown(): void {
     for (const bot of this.bots.values()) {
+      this.queueStore?.save(bot.id, bot.getQueueManager().snapshot());
       bot.disconnect();
     }
     this.bots.clear();

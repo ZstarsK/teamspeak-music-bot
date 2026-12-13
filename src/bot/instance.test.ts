@@ -1,9 +1,63 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlayMode } from "../audio/queue.js";
-import { chooseInitialQueueIndex, shouldForceTrackAdvance } from "./instance.js";
+import {
+  chooseInitialQueueIndex,
+  getReconnectDelayMs,
+  planResume,
+  RECONNECT_DELAYS_MS,
+  shouldForceTrackAdvance,
+} from "./instance.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("getReconnectDelayMs", () => {
+  it("backs off and then stays at the longest delay", () => {
+    expect(getReconnectDelayMs(0)).toBe(RECONNECT_DELAYS_MS[0]);
+    expect(getReconnectDelayMs(1)).toBe(RECONNECT_DELAYS_MS[1]);
+    expect(getReconnectDelayMs(99)).toBe(RECONNECT_DELAYS_MS.at(-1));
+  });
+
+  it("handles bad input", () => {
+    expect(getReconnectDelayMs(-3)).toBe(RECONNECT_DELAYS_MS[0]);
+    expect(getReconnectDelayMs(Number.NaN)).toBe(RECONNECT_DELAYS_MS.at(-1));
+  });
+});
+
+describe("planResume", () => {
+  const song = { id: "a", platform: "spotify", duration: 200 };
+
+  it("resumes a playing song a couple of seconds before the drop", () => {
+    expect(planResume({ playerState: "playing", song, elapsed: 90 })).toEqual({
+      songId: "a",
+      platform: "spotify",
+      positionSeconds: 88,
+      advance: false,
+    });
+  });
+
+  it("never resumes before the start", () => {
+    expect(planResume({ playerState: "playing", song, elapsed: 1 })?.positionSeconds).toBe(0);
+    expect(planResume({ playerState: "playing", song, elapsed: Number.NaN })?.positionSeconds).toBe(0);
+  });
+
+  it("moves on to the next song when the drop happened at the very end", () => {
+    expect(planResume({ playerState: "playing", song, elapsed: 198.5 })).toMatchObject({ advance: true });
+  });
+
+  it("resumes when the duration is unknown", () => {
+    expect(planResume({ playerState: "playing", song: { ...song, duration: 0 }, elapsed: 500 })).toMatchObject({
+      advance: false,
+      positionSeconds: 498,
+    });
+  });
+
+  it("does nothing when idle, paused or without a song", () => {
+    expect(planResume({ playerState: "idle", song, elapsed: 10 })).toBeNull();
+    expect(planResume({ playerState: "paused", song, elapsed: 10 })).toBeNull();
+    expect(planResume({ playerState: "playing", song: null, elapsed: 10 })).toBeNull();
+  });
 });
 
 describe("shouldForceTrackAdvance", () => {

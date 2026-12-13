@@ -1,5 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { findChannelByName } from "./client.js";
+import { findChannelByName, isRemovedByServer } from "./client.js";
+
+describe("isRemovedByServer", () => {
+  it("is true when our own client was kicked from the server or banned", () => {
+    expect(isRemovedByServer({ id: 7, reasonID: 5 }, 7)).toBe(true);
+    expect(isRemovedByServer({ id: 7, reasonID: 6 }, 7)).toBe(true);
+  });
+
+  it("ignores timeouts, server shutdowns and channel kicks", () => {
+    expect(isRemovedByServer({ id: 7, reasonID: 3 }, 7)).toBe(false); // timeout
+    expect(isRemovedByServer({ id: 7, reasonID: 11 }, 7)).toBe(false); // server shutdown
+    expect(isRemovedByServer({ id: 7, reasonID: 4 }, 7)).toBe(false); // kicked from channel
+  });
+
+  it("ignores other clients and an unknown own id", () => {
+    expect(isRemovedByServer({ id: 8, reasonID: 5 }, 7)).toBe(false);
+    expect(isRemovedByServer({ id: 0, reasonID: 5 }, 0)).toBe(false);
+  });
+});
 
 describe("findChannelByName", () => {
   const channels = [
