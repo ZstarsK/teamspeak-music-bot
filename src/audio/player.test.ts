@@ -90,6 +90,40 @@ describe("AudioPlayer ducking", () => {
     expect(ducked).toBe(400);
   });
 
+  it("glides a volume change across the frame instead of stepping", () => {
+    const player = new AudioPlayer(logger, { maxVolume: 100 });
+    const pcm = Buffer.alloc(3840);
+    for (let i = 0; i < pcm.length; i += 2) {
+      pcm.writeInt16LE(20000, i);
+    }
+    player.setVolume(10);
+    (player as any).applyVolume(pcm); // settle at 10%
+
+    player.setVolume(50);
+    const ramp = (player as any).applyVolume(pcm) as Buffer;
+    const samples: number[] = [];
+    for (let i = 0; i < ramp.length; i += 2) samples.push(ramp.readInt16LE(i));
+
+    expect(samples[0]).toBeLessThan(2100); // starts near the old 2000
+    expect(samples.at(-1)).toBe(10000); // ends exactly on the new gain
+    for (let i = 2; i < samples.length; i++) {
+      expect(samples[i]! - samples[i - 2]!).toBeGreaterThanOrEqual(0);
+      expect(samples[i]! - samples[i - 2]!).toBeLessThanOrEqual(10); // ~8.3 per sample pair
+    }
+    expect(samples[0]).toBe(samples[1]); // both channels share the gain
+
+    const steady = (player as any).applyVolume(pcm) as Buffer;
+    expect(peakSample(steady)).toBe(10000);
+    expect(steady.readInt16LE(0)).toBe(10000);
+  });
+
+  it("passes full-volume audio through without copying", () => {
+    const player = new AudioPlayer(logger, { maxVolume: 100 });
+    player.setVolume(100);
+    const pcm = Buffer.alloc(3840, 7);
+    expect((player as any).applyVolume(pcm)).toBe(pcm);
+  });
+
   it("clamps volume using the configured max volume", () => {
     const player = new AudioPlayer(logger, { maxVolume: 12 });
     player.setVolume(99);

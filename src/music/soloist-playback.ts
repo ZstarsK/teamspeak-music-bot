@@ -700,12 +700,15 @@ export class SoloistPlaybackEngine implements SpotifyPlaybackBackend {
       { reason: event.reason, attempt: active.captureRestarts, trackUri: active.trackUri },
       "Soloist audio capture closed; restarting it",
     );
+    // A new capture starts a new player session, which plays: put a pause back.
+    const wasPaused = active.player.getState() === "paused" || active.pausedByBot || active.takenOver;
     this.attachCapture(active);
     if (active.state === "playing") {
       this.syncPlayerPosition(active);
     } else {
       active.player.setDiscardingAudio(true);
     }
+    if (wasPaused) active.player.pause();
   }
 
   private handleEvent(event: SoloistEvent, previous: SoloistSnapshot, next: SoloistSnapshot): void {

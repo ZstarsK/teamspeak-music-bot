@@ -80,6 +80,8 @@ function getFfmpegCommand(): string {
 
 export interface PlayerEvents {
   frame: (opusFrame: Buffer) => void;
+  /** A run of frames ended: paused, flushed, out of audio or stopped. */
+  speechEnd: () => void;
   trackEnd: () => void;
   error: (err: Error) => void;
 }
@@ -104,6 +106,14 @@ const DUCKING_FADE_OUT_MS = 160;
 const PCM_SAMPLE_BLOCK_BYTES = 4; // 16-bit stereo
 const ENCODED_STREAM_INITIAL_BUFFER_BYTES = PCM_FRAME_BYTES * 50; // 1s of decoded 48kHz stereo PCM
 const ENCODED_STREAM_REBUFFER_BYTES = PCM_FRAME_BYTES * 75; // 1.5s of decoded 48kHz stereo PCM
+/**
+ * Held before sending from a live PCM source. A PulseAudio capture arrives
+ * in 60 ms bursts that can be ~20 ms late; with only what one burst brings,
+ * a late one leaves a 20 ms frame with nothing to send.
+ */
+const LIVE_PCM_JITTER_BUFFER_BYTES = PCM_FRAME_BYTES * 6; // 120ms
+/** Gains this close to 1 pass the PCM through unscaled. */
+const UNITY_GAIN = 0.999;
 const ENCODED_STREAM_NO_DATA_TIMEOUT_MS = 15_000;
 const PCM_STREAM_NO_DATA_TIMEOUT_MS = 10_000;
 const EXTERNAL_STREAM_STALL_TIMEOUT_MS = 6_000;
@@ -138,6 +148,14 @@ interface PlaybackSessionOptions {
   cleanup?: () => void | Promise<void>;
   initialBufferBytes?: number;
   rebufferBytes?: number;
+  /**
+   * The source runs in real time on its own clock (a PulseAudio capture). It
+   * is never paused: its producer would pile the audio up on its side instead
+   * (parec aborts at 96 MB). Audio that arrives while the player is paused is
+   * dropped, and after every flush the buffer refills to rebufferBytes before
+   * frames go out again.
+   */
+  live?: boolean;
   suppressTrackEnd?: boolean;
   onSourceClosed?: (event: ExternallyControlledSourceCloseEvent) => void | Promise<void>;
   onSourceFailure?: (err: Error) => void | Promise<void>;
@@ -176,6 +194,11 @@ function createDirectPcmSource(
       queueMicrotask(finish);
     },
   };
+}
+
+function clampSample(value: number): number {
+  const sample = Math.round(value);
+  return sample > 32767 ? 32767 : sample < -32768 ? -32768 : sample;
 }
 
 /** Check whether playback depends on a caller-owned streaming source */
@@ -224,7 +247,12 @@ export class AudioPlayer extends EventEmitter {
   private initialBufferTargetBytes = 0;
   private rebuffering = false;
   private rebufferTargetBytes = 0;
+  private liveSource = false;
   private suppressTrackEnd = false;
+  /** Frames went out since the last speechEnd. */
+  private talking = false;
+  /** Gain at the end of the last frame, where the next frame's ramp starts. */
+  private lastGain: number | null = null;
 
   constructor(logger: Logger, options: AudioPlayerOptions = {}) {
     super();
@@ -337,7 +365,16 @@ export class AudioPlayer extends EventEmitter {
     };
     // Already in the encoder's format: no decode or resample step needed.
     if (inputSampleRate === NATIVE_PCM_SAMPLE_RATE && seekSeconds <= 0) {
-      this.startSession(session, (handlers) => createDirectPcmSource(input, handlers, this.logger));
+      // Live audio comes in bursts at its own pace; nothing else smooths it.
+      this.startSession(
+        {
+          ...session,
+          initialBufferBytes: LIVE_PCM_JITTER_BUFFER_BYTES,
+          rebufferBytes: LIVE_PCM_JITTER_BUFFER_BYTES,
+          live: true,
+        },
+        (handlers) => createDirectPcmSource(input, handlers, this.logger),
+      );
       return;
     }
     const args: string[] = [];
@@ -502,6 +539,7 @@ export class AudioPlayer extends EventEmitter {
     this.initialBuffering = this.initialBufferTargetBytes > 0;
     this.rebufferTargetBytes = Math.max(0, options.rebufferBytes ?? 0);
     this.rebuffering = false;
+    this.liveSource = options.live === true;
     this.suppressTrackEnd = options.suppressTrackEnd === true;
     let sourceFailureReported = false;
     let sourceCloseReported = false;
@@ -656,7 +694,8 @@ export class AudioPlayer extends EventEmitter {
         if (noDataTimer) clearTimeout(noDataTimer);
         this.logger.info({ source: current.kind, bytes: chunk.length }, "First PCM data received");
       }
-      if (this.discardingAudio) {
+      // A paused live source keeps producing; what it sends meanwhile is stale.
+      if (this.discardingAudio || (this.liveSource && this.state === "paused")) {
         this.discardPcmChunk(chunk);
         return;
       }
@@ -679,8 +718,16 @@ export class AudioPlayer extends EventEmitter {
       }
       // Backpressure: stop reading the source while the buffer is too large
       if (this.pcmBuffer.length > AudioPlayer.BUFFER_HIGH_WATER && !this.sourcePaused) {
-        current.output.pause();
-        this.sourcePaused = true;
+        if (this.liveSource) {
+          // Far behind a source that cannot wait: drop the oldest audio instead.
+          const excess = this.pcmBuffer.length - AudioPlayer.BUFFER_LOW_WATER;
+          const dropBytes = excess - (excess % PCM_SAMPLE_BLOCK_BYTES);
+          this.pcmBuffer = this.pcmBuffer.subarray(dropBytes);
+          this.logger.warn({ dropBytes }, "Playback fell behind the live PCM source; dropped the oldest audio");
+        } else {
+          current.output.pause();
+          this.sourcePaused = true;
+        }
       }
     };
     current.output.on("data", onData);
@@ -711,7 +758,13 @@ export class AudioPlayer extends EventEmitter {
       if (loopSessionId !== this.sessionId) return;
       if (!this.frameLoopRunning) return;
 
+      let sent = false;
       if (this.state === "playing") {
+        if ((this.initialBuffering || this.rebuffering) && !this.source) {
+          // Nothing more is coming: play out what is left instead of waiting.
+          this.initialBuffering = false;
+          this.rebuffering = false;
+        }
         if (this.initialBuffering || this.rebuffering) {
           this.nextFrameTime = performance.now();
         } else if (this.pcmBuffer.length < PCM_FRAME_BYTES && this.source && this.rebufferTargetBytes > 0) {
@@ -722,14 +775,16 @@ export class AudioPlayer extends EventEmitter {
             "Playback buffer underrun, rebuffering",
           );
         } else {
-          this.sendNextFrame();
+          sent = this.sendNextFrame();
         }
       } else if (this.state === "paused") {
         this.nextFrameTime = performance.now();
       }
+      if (!sent) this.endSpeech();
 
       if (!this.source && this.pcmBuffer.length < PCM_FRAME_BYTES) {
         this.frameLoopRunning = false;
+        this.endSpeech();
         if (this.state !== "idle") {
           this.state = "idle";
           // Don't emit trackEnd if the source failed — prevents infinite retry cascade
@@ -749,8 +804,9 @@ export class AudioPlayer extends EventEmitter {
     }, delay);
   }
 
-  private sendNextFrame(): void {
-    if (this.pcmBuffer.length < PCM_FRAME_BYTES) return;
+  /** Send one frame from the buffer. True if a frame went out. */
+  private sendNextFrame(): boolean {
+    if (this.pcmBuffer.length < PCM_FRAME_BYTES) return false;
 
     const pcmFrame = this.pcmBuffer.subarray(0, PCM_FRAME_BYTES);
     this.pcmBuffer = this.pcmBuffer.subarray(PCM_FRAME_BYTES);
@@ -763,6 +819,7 @@ export class AudioPlayer extends EventEmitter {
     try {
       const adjusted = this.applyVolume(pcmFrame);
       const opusFrame = this.encoder.encode(adjusted);
+      this.talking = true;
       this.emit("frame", opusFrame);
       this.framesPlayed++;
       this.lastFrameAt = Date.now();
@@ -774,22 +831,40 @@ export class AudioPlayer extends EventEmitter {
       if (this.framesPlayed % 500 === 0) {
         this.logger.debug({ framesPlayed: this.framesPlayed, elapsed: this.getElapsed() }, "Playback progress");
       }
+      return true;
     } catch (err) {
       this.logger.error({ err }, "Error encoding/sending audio frame");
       this.emit("error", err as Error);
+      return false;
     }
   }
 
+  /** Tell listeners the frames stopped, once per run of frames. */
+  private endSpeech(): void {
+    if (!this.talking) return;
+    this.talking = false;
+    this.emit("speechEnd");
+  }
+
+  /**
+   * Scale one frame by volume × ducking. The gain moves linearly across the
+   * frame from where the last frame ended, so volume and ducking changes
+   * glide instead of stepping every 20 ms (an audible click or zipper).
+   */
   private applyVolume(pcm: Buffer): Buffer {
-    const factor = this.getVolumeFactor();
-    if (factor >= 0.999) return Buffer.from(pcm);
+    const target = this.getVolumeFactor();
+    const start = this.lastGain ?? target;
+    this.lastGain = target;
+    // Encoded synchronously and never written to afterwards: no copy needed.
+    if (start >= UNITY_GAIN && target >= UNITY_GAIN) return pcm;
     const out = Buffer.alloc(pcm.length);
-    for (let i = 0; i < pcm.length; i += 2) {
-      let sample = pcm.readInt16LE(i);
-      sample = Math.round(sample * factor);
-      if (sample > 32767) sample = 32767;
-      else if (sample < -32768) sample = -32768;
-      out.writeInt16LE(sample, i);
+    const sampleFrames = Math.floor(pcm.length / PCM_SAMPLE_BLOCK_BYTES);
+    const step = sampleFrames > 0 ? (target - start) / sampleFrames : 0;
+    let gain = start;
+    for (let i = 0; i + PCM_SAMPLE_BLOCK_BYTES <= pcm.length; i += PCM_SAMPLE_BLOCK_BYTES) {
+      gain += step;
+      out.writeInt16LE(clampSample(pcm.readInt16LE(i) * gain), i);
+      out.writeInt16LE(clampSample(pcm.readInt16LE(i + 2) * gain), i + 2);
     }
     return out;
   }
@@ -849,6 +924,14 @@ export class AudioPlayer extends EventEmitter {
       : this.pcmBuffer.subarray(this.pcmBuffer.length - remainder);
     this.resumeSourceOutput();
     this.nextFrameTime = performance.now();
+    this.refillIfLive();
+  }
+
+  /** A live source starts again from an empty buffer: refill before sending. */
+  private refillIfLive(): void {
+    if (this.liveSource && this.source && this.pcmBuffer.length < this.rebufferTargetBytes) {
+      this.rebuffering = true;
+    }
   }
 
   private resumeSourceOutput(): void {
@@ -878,6 +961,7 @@ export class AudioPlayer extends EventEmitter {
       this.logger.info("Discarding PCM output");
     } else {
       this.nextFrameTime = performance.now();
+      this.refillIfLive();
       this.logger.info("Resuming PCM output");
     }
   }
@@ -901,6 +985,7 @@ export class AudioPlayer extends EventEmitter {
     if (this.state === "paused") {
       this.state = "playing";
       this.nextFrameTime = performance.now();
+      this.refillIfLive();
       this.logger.debug("Playback resumed");
     }
   }
@@ -908,6 +993,7 @@ export class AudioPlayer extends EventEmitter {
   stop(options: { skipCleanup?: boolean } = {}): void {
     this.sessionId++;
     this.frameLoopRunning = false;
+    this.endSpeech();
     this.detachSourceOutput?.();
     this.detachSourceOutput = null;
     if (this.source) {
@@ -935,7 +1021,9 @@ export class AudioPlayer extends EventEmitter {
     this.initialBufferTargetBytes = 0;
     this.rebuffering = false;
     this.rebufferTargetBytes = 0;
+    this.liveSource = false;
     this.suppressTrackEnd = false;
+    this.lastGain = null;
   }
 
   private terminateFfmpegProcess(process: ChildProcess, reason: string): void {

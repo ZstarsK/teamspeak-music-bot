@@ -51,6 +51,7 @@ vi.mock("../ts-protocol/client.js", async () => {
     async execCommand(): Promise<void> {}
     async sendCommandNoWait(): Promise<void> {}
     sendVoiceData(): void {}
+    sendVoiceEnd(): void {}
     getChannelId(): bigint {
       return 1n;
     }

@@ -279,6 +279,10 @@ export class BotInstance extends EventEmitter {
       this.tsClient.sendVoiceData(opusFrame);
     });
 
+    this.player.on("speechEnd", () => {
+      this.tsClient.sendVoiceEnd();
+    });
+
     this.player.on("trackEnd", () => {
       this.logger.debug("Track ended, advancing queue");
       this.playNext().catch((err) => {

@@ -111,19 +111,145 @@ describe("AudioPlayer direct 48 kHz PCM", () => {
     player.stop({ skipCleanup: true });
   });
 
-  it("applies backpressure to the caller's stream and releases it on flush", async () => {
+  it("never pauses a live stream, and drops what it sends while paused", async () => {
     const player = new AudioPlayer(logger);
     const input = new PassThrough({ highWaterMark: 1 << 20 });
     player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
-    player.pause(); // nothing drains the buffer while paused
+    player.pause();
 
     input.write(Buffer.alloc(PCM_FRAME_BYTES * 300)); // ~1.1 MB, past the 960 KB high-water mark
     await new Promise((resolve) => setImmediate(resolve));
-    expect(input.isPaused()).toBe(true);
+    expect(input.isPaused()).toBe(false);
+    expect(player.getBufferedAudioBytes()).toBe(0);
+    player.stop({ skipCleanup: true });
+  });
+
+  it("drops the oldest audio when playback falls far behind a live stream", async () => {
+    const player = new AudioPlayer(logger);
+    const input = new PassThrough({ highWaterMark: 1 << 20 });
+    player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
+
+    input.write(Buffer.alloc(PCM_FRAME_BYTES * 300));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(input.isPaused()).toBe(false);
+    expect(player.getBufferedAudioBytes()).toBeLessThanOrEqual(480 * 1024);
+    expect(player.getBufferedAudioBytes()).toBeGreaterThan(400 * 1024);
+    player.stop({ skipCleanup: true });
+  });
+
+  it("still applies backpressure to an ffmpeg source and releases it on flush", async () => {
+    const ffmpeg = mockFfmpegProcess();
+    childProcessMock.spawn.mockReturnValueOnce(ffmpeg);
+    const player = new AudioPlayer(logger);
+    player.playPcmStream(new PassThrough(), { inputSampleRate: 44_100, suppressTrackEnd: true });
+    player.pause();
+
+    ffmpeg.stdout.write(Buffer.alloc(PCM_FRAME_BYTES * 300));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ffmpeg.stdout.isPaused()).toBe(true);
 
     player.flushBufferedAudio();
-    expect(input.isPaused()).toBe(false);
+    expect(ffmpeg.stdout.isPaused()).toBe(false);
     player.stop({ skipCleanup: true });
+  });
+
+  it("holds live PCM until 120 ms is buffered, and again after every flush", async () => {
+    vi.useFakeTimers();
+    const player = new AudioPlayer(logger);
+    const input = new PassThrough();
+    const frames: Buffer[] = [];
+    player.on("frame", (frame: Buffer) => frames.push(frame));
+    player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
+
+    input.write(tone(3)); // one 60 ms burst from parec
+    await vi.advanceTimersByTimeAsync(100);
+    expect(frames).toHaveLength(0);
+    input.write(tone(3));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(frames.length).toBeGreaterThan(0);
+
+    player.flushBufferedAudio(); // seek, resume: the old audio is dropped
+    const beforeRefill = frames.length;
+    input.write(tone(3));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(frames).toHaveLength(beforeRefill);
+    input.write(tone(3));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(frames.length).toBeGreaterThan(beforeRefill);
+    player.stop({ skipCleanup: true });
+  });
+
+  it("keeps a steady 50 frames a second when 60 ms bursts arrive up to 40 ms late", async () => {
+    vi.useFakeTimers();
+    const player = new AudioPlayer(logger);
+    const input = new PassThrough();
+    let frames = 0;
+    let speechEnds = 0;
+    player.on("frame", () => frames++);
+    player.on("speechEnd", () => speechEnds++);
+    player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
+
+    // Bursts every 60 ms, every third one 40 ms late (the next on time again).
+    for (let burst = 0; burst < 50; burst++) {
+      const lateMs = burst % 3 === 2 ? 40 : 0;
+      await vi.advanceTimersByTimeAsync(lateMs);
+      input.write(tone(3));
+      await vi.advanceTimersByTimeAsync(60 - lateMs);
+    }
+
+    expect(speechEnds).toBe(0); // never ran dry
+    expect(frames).toBeGreaterThanOrEqual(50 * 3 - 8);
+    player.stop({ skipCleanup: true });
+    expect(speechEnds).toBe(1);
+  });
+
+  it("signals the end of speech once each time frames stop", async () => {
+    vi.useFakeTimers();
+    const player = new AudioPlayer(logger);
+    const input = new PassThrough();
+    const events: string[] = [];
+    const ends = () => events.filter((e) => e === "end").length;
+    player.on("frame", () => events.push("frame"));
+    player.on("speechEnd", () => events.push("end"));
+    player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(events).toEqual([]); // nothing sent yet, nothing to end
+
+    input.write(tone(40));
+    await vi.advanceTimersByTimeAsync(100);
+    player.pause();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(events.at(-1)).toBe("end");
+    expect(ends()).toBe(1);
+
+    player.resume();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(events.at(-1)).toBe("frame");
+
+    player.setDiscardingAudio(true); // seek / track change
+    await vi.advanceTimersByTimeAsync(60);
+    expect(ends()).toBe(2);
+    player.stop({ skipCleanup: true }); // already ended
+    expect(ends()).toBe(2);
+  });
+
+  it("plays out a short stream that ends before the buffer fills", async () => {
+    vi.useFakeTimers();
+    const player = new AudioPlayer(logger);
+    const input = new PassThrough();
+    let frames = 0;
+    let speechEnds = 0;
+    player.on("frame", () => frames++);
+    player.on("speechEnd", () => speechEnds++);
+    player.playPcmStream(input, { inputSampleRate: 48_000, suppressTrackEnd: true });
+
+    input.end(tone(3));
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(frames).toBe(3);
+    expect(speechEnds).toBe(1);
+    expect(player.getState()).toBe("idle");
   });
 
   it("stop runs the cleanup, detaches from the stream and leaves it to its owner", async () => {

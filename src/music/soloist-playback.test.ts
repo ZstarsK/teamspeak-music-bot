@@ -472,6 +472,20 @@ describe("SoloistPlaybackEngine", () => {
     expect(server.commands).toHaveLength(0);
   });
 
+  it("stays paused when the audio capture restarts during a pause", async () => {
+    const { server, engine, player, asPlayer, captures } = setup();
+    await engine.play(song(), asPlayer, vi.fn());
+    player.pause();
+    await engine.pause();
+    server.commands.length = 0;
+
+    player.closeSource("closed");
+    await flush();
+    expect(captures).toHaveLength(2);
+    expect(player.getState()).toBe("paused");
+    expect(server.commands).toHaveLength(0);
+  });
+
   it("picks the track up where it was after Soloist restarts mid-song", async () => {
     const { server, engine, player, asPlayer } = setup();
     const onEnd = vi.fn();

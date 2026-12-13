@@ -20,6 +20,8 @@ import {
   type ServerProtocol,
 } from "./protocol-detect.js";
 import { TS6HttpQuery } from "./http-query.js";
+import { CODEC_OPUS_MUSIC } from "./voice.js";
+import { VoiceStream } from "./voice-stream.js";
 
 export { CODEC_OPUS_MUSIC } from "./voice.js";
 export type { ServerProtocol } from "./protocol-detect.js";
@@ -152,6 +154,13 @@ export class TS3Client extends EventEmitter {
   private detectedProtocol: ServerProtocol = "unknown";
   private httpQuery: TS6HttpQuery | null = null;
   private udpErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly voiceStream = new VoiceStream(
+    (payload) => {
+      if (!this.client || this.disconnecting) return;
+      this.client.sendVoice(payload, CODEC_OPUS_MUSIC);
+    },
+    (err) => this.logger.debug({ err }, "Failed to repeat end-of-voice packet"),
+  );
 
   constructor(private options: TS3ClientOptions, logger: Logger) {
     super();
@@ -186,6 +195,7 @@ export class TS3Client extends EventEmitter {
       this.client = null;
       this.clientId = 0;
     }
+    this.voiceStream.reset();
 
     const addr = `${this.options.host}:${this.options.port}`;
 
@@ -480,7 +490,7 @@ export class TS3Client extends EventEmitter {
   sendVoiceData(opusFrame: Buffer): void {
     if (!this.client || this.disconnecting) return;
     try {
-      this.client.sendVoice(opusFrame, 5);
+      this.voiceStream.frame(opusFrame);
       this.voiceFramesSent++;
       if (this.voiceFramesSent === 1) {
         this.logger.info({ opusBytes: opusFrame.length, clientId: this.clientId }, "First voice packet sent to TeamSpeak");
@@ -489,6 +499,19 @@ export class TS3Client extends EventEmitter {
       if (this.voiceFramesSent === 0) {
         this.logger.error({ err }, "Failed to send first voice packet");
       }
+    }
+  }
+
+  /** Mark the end of the current voice transmission (pause, stop, track change). */
+  sendVoiceEnd(): void {
+    if (!this.client || this.disconnecting) {
+      this.voiceStream.reset();
+      return;
+    }
+    try {
+      this.voiceStream.end();
+    } catch (err) {
+      this.logger.debug({ err }, "Failed to send end-of-voice packet");
     }
   }
 
@@ -511,6 +534,7 @@ export class TS3Client extends EventEmitter {
         this.disconnecting = false;
       });
     }
+    this.voiceStream.reset();
     this.clientId = 0;
     this.httpQuery = null;
     this.detectedProtocol = "unknown";
