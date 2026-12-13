@@ -20,6 +20,8 @@ import {
   type ServerProtocol,
 } from "./protocol-detect.js";
 import { TS6HttpQuery } from "./http-query.js";
+import { CODEC_OPUS_MUSIC } from "./voice.js";
+import { VoiceStream } from "./voice-stream.js";
 
 export { CODEC_OPUS_MUSIC } from "./voice.js";
 export type { ServerProtocol } from "./protocol-detect.js";
@@ -67,6 +69,33 @@ export interface TS3VoiceData {
 }
 
 const CHANNEL_JOIN_RETRY_DELAYS_MS = [0, 400, 1200];
+
+// TS3 notifyclientleftview reason ids
+const REASON_KICKED_FROM_SERVER = 5;
+const REASON_BANNED = 6;
+
+/**
+ * True when our own client left because an admin kicked or banned it, as
+ * opposed to a timeout or server shutdown (which should be reconnected).
+ */
+export function isRemovedByServer(
+  event: { id: number; reasonID: number },
+  ownClientId: number,
+): boolean {
+  if (ownClientId === 0 || Number(event.id) !== ownClientId) return false;
+  return event.reasonID === REASON_KICKED_FROM_SERVER || event.reasonID === REASON_BANNED;
+}
+
+/** TS error 2568: the server refuses the command for this client's permissions. */
+export const TS_ERROR_INSUFFICIENT_PERMISSIONS = "2568";
+
+/** True for a refusal that retrying cannot change. */
+export function isPermissionDenied(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if ((err as { id?: unknown }).id === TS_ERROR_INSUFFICIENT_PERMISSIONS) return true;
+  const message = (err as { message?: unknown }).message;
+  return typeof message === "string" && message.includes(`id=${TS_ERROR_INSUFFICIENT_PERMISSIONS}`);
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -136,6 +165,13 @@ export class TS3Client extends EventEmitter {
   private detectedProtocol: ServerProtocol = "unknown";
   private httpQuery: TS6HttpQuery | null = null;
   private udpErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly voiceStream = new VoiceStream(
+    (payload) => {
+      if (!this.client || this.disconnecting) return;
+      this.client.sendVoice(payload, CODEC_OPUS_MUSIC);
+    },
+    (err) => this.logger.debug({ err }, "Failed to repeat end-of-voice packet"),
+  );
 
   constructor(private options: TS3ClientOptions, logger: Logger) {
     super();
@@ -170,6 +206,7 @@ export class TS3Client extends EventEmitter {
       this.client = null;
       this.clientId = 0;
     }
+    this.voiceStream.reset();
 
     const addr = `${this.options.host}:${this.options.port}`;
 
@@ -285,6 +322,11 @@ export class TS3Client extends EventEmitter {
       this.emit("disconnected");
     });
 
+    this.client.on("clientLeave", (event: { id: number; reasonID: number; reasonMsg: string }) => {
+      if (!isRemovedByServer(event, this.clientId)) return;
+      this.emit("removedByServer", { reasonID: event.reasonID, reasonMsg: event.reasonMsg });
+    });
+
     this.client.on("clientEnter", (info: ClientInfo) => {
       this.logger.debug(
         { nickname: info.nickname, id: info.id },
@@ -373,6 +415,16 @@ export class TS3Client extends EventEmitter {
         return;
       } catch (err) {
         lastError = err;
+        if (isPermissionDenied(err)) {
+          // Listing channels and moving need permissions a plain bot may
+          // lack on purpose. The login already asked the server for this
+          // channel (client_default_channel), so stay where it put us.
+          this.logger.info(
+            { channelName: requestedName, cid: this.client?.channelID().toString() },
+            "No permission to look up or join the channel; staying where the login placed the bot",
+          );
+          return;
+        }
         this.logger.warn(
           { err, channelName: requestedName, attempt: attempt + 1 },
           "Failed to join channel, will retry if attempts remain",
@@ -459,7 +511,7 @@ export class TS3Client extends EventEmitter {
   sendVoiceData(opusFrame: Buffer): void {
     if (!this.client || this.disconnecting) return;
     try {
-      this.client.sendVoice(opusFrame, 5);
+      this.voiceStream.frame(opusFrame);
       this.voiceFramesSent++;
       if (this.voiceFramesSent === 1) {
         this.logger.info({ opusBytes: opusFrame.length, clientId: this.clientId }, "First voice packet sent to TeamSpeak");
@@ -468,6 +520,19 @@ export class TS3Client extends EventEmitter {
       if (this.voiceFramesSent === 0) {
         this.logger.error({ err }, "Failed to send first voice packet");
       }
+    }
+  }
+
+  /** Mark the end of the current voice transmission (pause, stop, track change). */
+  sendVoiceEnd(): void {
+    if (!this.client || this.disconnecting) {
+      this.voiceStream.reset();
+      return;
+    }
+    try {
+      this.voiceStream.end();
+    } catch (err) {
+      this.logger.debug({ err }, "Failed to send end-of-voice packet");
     }
   }
 
@@ -490,6 +555,7 @@ export class TS3Client extends EventEmitter {
         this.disconnecting = false;
       });
     }
+    this.voiceStream.reset();
     this.clientId = 0;
     this.httpQuery = null;
     this.detectedProtocol = "unknown";

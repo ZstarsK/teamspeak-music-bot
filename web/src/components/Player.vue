@@ -60,7 +60,7 @@
           min="0"
           :max="maxVolume"
           :value="Math.min(activeBot?.volume ?? maxVolume, maxVolume)"
-          @change="onVolumeChange"
+          @input="onVolumeChange"
           class="volume-slider"
         />
         <button class="control-btn" :class="{ active: showQueue }" @click="showQueue = !showQueue">
@@ -170,9 +170,10 @@ function togglePlay() {
   }
 }
 
+// Sent while dragging: the store keeps one request in flight and sends only the newest value.
 function onVolumeChange(e: Event) {
   const target = e.target as HTMLInputElement;
-  store.setVolume(parseInt(target.value));
+  store.setVolume(parseInt(target.value, 10));
 }
 
 const modeOrder = ['seq', 'loop', 'random', 'rloop'] as const;

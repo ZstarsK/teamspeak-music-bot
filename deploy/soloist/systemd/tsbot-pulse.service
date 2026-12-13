@@ -1,0 +1,26 @@
+[Unit]
+Description=PulseAudio virtual sound card for Spotify Soloist (TSMusicBot)
+After=network.target
+
+[Service]
+Type=simple
+User=tsbot-audio
+Group=tsbot-audio
+RuntimeDirectory=tsbot-pulse
+RuntimeDirectoryMode=0755
+Environment=HOME=/run/tsbot-pulse
+Environment=XDG_RUNTIME_DIR=/run/tsbot-pulse
+Environment=PULSE_RUNTIME_PATH=/run/tsbot-pulse
+# Soloist renders 44.1 kHz; the sink runs at the Opus encoder's 48 kHz, so
+# PulseAudio resamples every stream. Its default (speex-float-1) is a low
+# quality resampler; soxr-vhq costs little CPU for a single stereo stream.
+ExecStart=/usr/bin/pulseaudio --daemonize=no --exit-idle-time=-1 --disallow-exit -n --use-pid-file=no --log-target=stderr --resample-method=soxr-vhq "--load=module-native-protocol-unix auth-anonymous=1 socket=/run/tsbot-pulse/native" "--load=module-null-sink sink_name=soloist_sink rate=48000 channels=2 sink_properties=device.description=SoloistSink"
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

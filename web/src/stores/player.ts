@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import axios from 'axios';
+import { sendControl, type PlayerControlAction } from '../lib/control-socket.js';
 
 export interface Song {
   id: string;
@@ -69,6 +70,44 @@ interface TimingState {
 }
 
 const HOME_CACHE_TTL = 5 * 60 * 1000;
+/**
+ * How long a volume set here outranks the server's reports. Updates sent
+ * before the change can still arrive afterwards over the slow link and
+ * would make the slider jump back.
+ */
+const VOLUME_OVERRIDE_MS = 3000;
+
+/** Volume requests per bot: one in flight, and only the newest value waits. */
+const volumeSenders: Record<string, { inFlight: boolean; pending: number | null }> = {};
+const volumeOverrides: Record<string, { value: number; until: number }> = {};
+
+/**
+ * Run a player control over the WebSocket, or over HTTP when it is not
+ * connected; HTTP takes `httpBody`, as the player API expects.
+ */
+async function playerControl(
+  botId: string,
+  action: PlayerControlAction,
+  value?: unknown,
+  httpBody?: Record<string, unknown>,
+): Promise<void> {
+  const viaSocket = sendControl(botId, action, value);
+  if (viaSocket) {
+    await viaSocket;
+    return;
+  }
+  await axios.post(`/api/player/${botId}/${action}`, httpBody);
+}
+
+function withVolumeOverride(botId: string, status: BotStatus): BotStatus {
+  const override = volumeOverrides[botId];
+  if (!override) return status;
+  if (status.volume === override.value || Date.now() > override.until) {
+    delete volumeOverrides[botId];
+    return status;
+  }
+  return { ...status, volume: override.value };
+}
 
 function defaultTiming(): TimingState {
   return { serverElapsed: 0, serverSyncTime: 0, wasPlaying: false };
@@ -137,6 +176,22 @@ export const usePlayerStore = defineStore('player', {
       this.timings[botId] = { ...current, ...partial };
     },
 
+    /** Show a change at once; the server's next update confirms or corrects it. */
+    _patchBot(botId: string, partial: Partial<BotStatus>) {
+      const index = this.bots.findIndex((b) => b.id === botId);
+      if (index >= 0) this.bots[index] = { ...this.bots[index], ...partial };
+    },
+
+    /** A control request failed: drop the optimistic state for the server's. */
+    async _recoverFromFailedControl(err: unknown) {
+      console.warn('Player control failed', err);
+      try {
+        await this.fetchBots();
+      } catch {
+        // the WebSocket brings the state back once the server is reachable
+      }
+    },
+
     getQueueForBot(botId: string): Song[] {
       return this.queues[botId] ?? [];
     },
@@ -149,7 +204,8 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    updateBotStatus(botId: string, status: BotStatus) {
+    updateBotStatus(botId: string, incoming: BotStatus) {
+      const status = withVolumeOverride(botId, incoming);
       const prev = this.bots.find((b) => b.id === botId);
       const prevSongId = prev?.currentSong?.id;
 
@@ -225,7 +281,7 @@ export const usePlayerStore = defineStore('player', {
 
     async fetchBots() {
       const res = await axios.get('/api/bot');
-      this.bots = res.data.bots;
+      this.bots = (res.data.bots as BotStatus[]).map((bot) => withVolumeOverride(bot.id, bot));
       if (!this.activeBotId && this.bots.length > 0) {
         this.activeBotId = this.bots[0].id;
       }
@@ -239,6 +295,18 @@ export const usePlayerStore = defineStore('player', {
           });
         }
       }
+    },
+
+    /** The server's periodic position for a playing bot (over the WebSocket). */
+    applyServerElapsed(botId: string, elapsed: unknown) {
+      const bot = this.bots.find((b) => b.id === botId);
+      // Sent before a pause this page already shows: keep the frozen position.
+      if (!bot || !bot.playing || bot.paused || typeof elapsed !== 'number' || !Number.isFinite(elapsed)) return;
+      this._setTiming(botId, {
+        serverElapsed: elapsed,
+        serverSyncTime: Date.now(),
+        wasPlaying: true,
+      });
     },
 
     /** Poll server for real elapsed time for active bot */
@@ -329,19 +397,36 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async pause() {
-      if (!this.activeBotId) return;
+      const botId = this.activeBotId;
+      if (!botId) return;
       // Freeze elapsed at current interpolated value
-      this._setTiming(this.activeBotId, {
+      this._setTiming(botId, {
         serverElapsed: this.elapsed,
         wasPlaying: false,
       });
-      await axios.post(`/api/player/${this.activeBotId}/pause`);
+      this._patchBot(botId, { playing: false, paused: true });
+      try {
+        await playerControl(botId, 'pause');
+      } catch (err) {
+        await this._recoverFromFailedControl(err);
+      }
     },
 
     async resume() {
-      if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/resume`);
-      this._setTiming(this.activeBotId, {
+      const botId = this.activeBotId;
+      if (!botId) return;
+      this._patchBot(botId, { playing: true, paused: false });
+      this._setTiming(botId, {
+        serverSyncTime: Date.now(),
+        wasPlaying: true,
+      });
+      try {
+        await playerControl(botId, 'resume');
+      } catch (err) {
+        await this._recoverFromFailedControl(err);
+        return;
+      }
+      this._setTiming(botId, {
         serverSyncTime: Date.now(),
         wasPlaying: true,
       });
@@ -350,14 +435,14 @@ export const usePlayerStore = defineStore('player', {
 
     async next() {
       if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/next`);
+      await playerControl(this.activeBotId, 'next');
       this._setTiming(this.activeBotId, { serverElapsed: 0 });
       this._syncAfterAction();
     },
 
     async prev() {
       if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/prev`);
+      await playerControl(this.activeBotId, 'prev');
       this._setTiming(this.activeBotId, { serverElapsed: 0 });
       this._syncAfterAction();
     },
@@ -374,20 +459,56 @@ export const usePlayerStore = defineStore('player', {
 
     async seek(position: number) {
       if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/seek`, { position });
+      await playerControl(this.activeBotId, 'seek', position, { position });
       this._setTiming(this.activeBotId, { serverElapsed: position });
       this._syncAfterAction();
     },
 
+    /**
+     * Set the volume as the slider moves. The slider follows at once; requests
+     * go one at a time and only the newest waiting value is sent next, so a
+     * drag cannot pile up requests or land on a stale value.
+     */
     async setVolume(volume: number) {
-      if (!this.activeBotId) return;
-      const clampedVolume = Math.max(0, Math.min(this.maxVolume, volume));
-      await axios.post(`/api/player/${this.activeBotId}/volume`, { volume: clampedVolume });
+      const botId = this.activeBotId;
+      if (!botId || !Number.isFinite(volume)) return;
+      const value = Math.round(Math.max(0, Math.min(this.maxVolume, volume)));
+      this._patchBot(botId, { volume: value });
+      volumeOverrides[botId] = { value, until: Date.now() + VOLUME_OVERRIDE_MS };
+
+      const sender = (volumeSenders[botId] ??= { inFlight: false, pending: null });
+      sender.pending = value;
+      if (sender.inFlight) return;
+      sender.inFlight = true;
+      try {
+        while (sender.pending !== null) {
+          const next = sender.pending;
+          sender.pending = null;
+          try {
+            await playerControl(botId, 'volume', next, { volume: next });
+          } catch (err) {
+            sender.pending = null;
+            delete volumeOverrides[botId];
+            await this._recoverFromFailedControl(err);
+          }
+        }
+      } finally {
+        sender.inFlight = false;
+      }
+      // Keep the override a moment past the last send: its update is still on the way.
+      const override = volumeOverrides[botId];
+      if (override) override.until = Date.now() + VOLUME_OVERRIDE_MS;
     },
 
     async setMode(mode: string) {
-      if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/mode`, { mode });
+      const botId = this.activeBotId;
+      if (!botId) return;
+      this._patchBot(botId, { playMode: mode });
+      try {
+        await playerControl(botId, 'mode', mode, { mode });
+      } catch (err) {
+        await this._recoverFromFailedControl(err);
+      }
     },
 
     async fetchHomeData() {

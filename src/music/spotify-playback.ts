@@ -254,7 +254,16 @@ class SpotifySidecar {
   }
 }
 
-export class SpotifyPlaybackEngine {
+/** What the bot needs from a Spotify playback implementation. */
+export interface SpotifyPlaybackBackend {
+  play(song: Song, player: AudioPlayer, onEnd: () => void | Promise<void>): Promise<void>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  seek(seconds: number): Promise<void>;
+  shutdown(): void;
+}
+
+export class SpotifyPlaybackEngine implements SpotifyPlaybackBackend {
   private librespot: ChildProcess | null = null;
   private watcher: ReturnType<typeof setInterval> | null = null;
   private eventOffset = 0;

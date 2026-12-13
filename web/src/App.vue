@@ -17,7 +17,7 @@ import Player from './components/Player.vue';
 
 const playerStore = usePlayerStore();
 const theme = computed(() => playerStore.theme);
-const { connect } = useWebSocket();
+const { connect, connected } = useWebSocket();
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -26,8 +26,10 @@ onMounted(() => {
   connect();
   playerStore.fetchBots();
   playerStore.fetchGlobalSettings();
-  // Periodically sync elapsed time from server (ground truth)
-  syncTimer = setInterval(() => playerStore.syncElapsed(), 3000);
+  // The server pushes the position over the WebSocket; poll only without it.
+  syncTimer = setInterval(() => {
+    if (!connected.value) playerStore.syncElapsed();
+  }, 3000);
 });
 
 onUnmounted(() => {
